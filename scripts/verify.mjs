@@ -135,6 +135,14 @@ try {
   check('Atnaujinus atvaizdavimą vaizdas pasiveja garsą per raktinį kadrą', back.skippedCatchUp > 0 && back.drawn - h2.drawn >= 30 && Math.abs(back.avDriftMs) < 40 && !back.error,
     `praleista paketų ${back.skippedCatchUp}, kadrų +${back.drawn - h2.drawn}, nuokrypis ${back.avDriftMs.toFixed(1)} ms`);
 
+  // „Iš naujo“: nauja sesija nuo pradžios, serveryje lieka viena sesija.
+  await page.click('#restart');
+  await page.waitForFunction(() => window.__demo.drawn > 30, null, { timeout: 20000 });
+  const rs = await snap();
+  const hr = await health();
+  check('„Iš naujo“: laikrodis nuo pradžios, viena sesija serveryje', rs.clockMs < 3000 && rs.drawn > 30 && hr.sessions.length === 1 && !rs.error,
+    `laikrodis ${(rs.clockMs / 1000).toFixed(2)} s, kadrų ${rs.drawn}, sesijų ${hr.sessions.length}`);
+
   if (process.env.VERIFY_TO_END) {
     await page.waitForFunction(() => window.__demo.state === 'baigta', null, { timeout: 120000 });
     const e = await snap();

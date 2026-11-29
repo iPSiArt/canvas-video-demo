@@ -16,17 +16,18 @@ Duomenys surinkti 2026-11-29 iš gyvų šaltinių, ne iš atminties:
 - projektų būklė – GitHub ir npm.
 
 Kur faktas ne patikrintas, o išvestas, parašyta „(išvesta)“; kur nepavyko patikrinti – „(nepatikrinta)“.
+Žaliavinė faktų lentelė su visomis versijomis ir citatomis: [`docs/research-factsheet.md`](docs/research-factsheet.md).
 Atskirai demo veikimas išmatuotas trijuose varikliuose (žr. [patikrą](#patikra)).
 
 ### Suvestinė
 
 | | JSMpeg | **WebCodecs + canvas** | Broadway / ffmpeg.wasm | MJPEG kadrai per WS | WebRTC + canvas |
 |---|---|---|---|---|---|
-| Vaizdo kodekai | tik MPEG-1 (+ MP2 garsas) | H.264, VP8, VP9, AV1, HEVC (pagal naršyklę) | Broadway: tik H.264 Baseline; ffmpeg.wasm: beveik viskas, bet paketiniu režimu | JPEG/WebP (atskiri kadrai) | VP8/VP9/H.264/AV1 per RTP |
+| Vaizdo kodekai | tik MPEG-1 (+ MP2 garsas) | H.264, VP8, VP9, AV1, HEVC (pagal naršyklę) | Broadway: tik H.264 Baseline; ffmpeg.wasm: ffmpeg kodekai (išvesta), bet tik paketiniu režimu | JPEG/WebP (atskiri kadrai) | naršyklės WebRTC kodekai (sąrašas nepatikrintas) |
 | Dekodavimas | programinis, WASM, pagrindinėje gijoje | aparatinis, kai yra | programinis (WASM / asm.js) | naršyklės paveikslėlių dekoderis | naršyklės WebRTC dekoderis |
-| Latencija | README teigia „~50 ms“ (jų teiginys, ne matavimas) | priklauso nuo GOP, B kadrų ir jūsų buferio | Broadway nepatikrinta; ffmpeg.wasm netinka realiam laikui (išvesta) | maža: nėra GOP ir kadrų perrikiavimo | mažiausia (sukurta realiam laikui) |
+| Latencija | README teigia „~50 ms“ (jų teiginys, ne matavimas) | priklauso nuo GOP, B kadrų ir jūsų buferio | Broadway nepatikrinta; ffmpeg.wasm netinka realiam laikui (išvesta) | maža: nėra GOP ir kadrų perrikiavimo (skaičius nepatikrintas) | protokolas skirtas realiam laikui (skaičius nepatikrintas) |
 | A/V sinchronizacija | srautiniu režimu laiko žymės ignoruojamos | savo: µs laiko žymės + garso laikrodis | nėra, viską darote patys | savo, paprasta | savo, kai kadrus ištraukiate patys (nepatikrinta) |
-| Palaikymas | „bet kuri moderni naršyklė“ | Chrome/Edge 94+, Firefox 130+ (stalinis), Safari 16.4+; **Firefox Android – ne** | plačiai (tik WASM) | plačiausias: `createImageBitmap` Chrome 50, Firefox 42, Safari 15 | `MediaStreamTrackProcessor`: Chrome 94 (dalinis), Safari 18 (tik worker, tik vaizdas), Firefox – ne |
+| Palaikymas | „bet kuri moderni naršyklė“ (jų teiginys) | Chrome/Edge 94+, Firefox 130+ (stalinis), Safari 16.4+; **Firefox Android – ne** | nedokumentuota; reikia WASM (išvesta) | plačiausias: `createImageBitmap` Chrome 50, Firefox 42, Safari 15 | `MediaStreamTrackProcessor`: Chrome 94 (dalinis), Safari 18 (tik worker, tik vaizdas), Firefox – ne |
 | Be media elemento? | **taip** | **taip** | Broadway taip; ffmpeg.wasm pavyzdžiai baigiasi `<video>` | **taip** | **ne visada** (Chrome nuotolinis garsas be media elemento tylus) |
 | Projekto būklė | paskutinis commit 2022-09-20 | naršyklių standartas | Broadway paskutinis commit 2022-07-24; ffmpeg.wasm main 2025-09-17 | – | standartas |
 
@@ -109,9 +110,13 @@ Atskirai demo veikimas išmatuotas trijuose varikliuose (žr. [patikrą](#patikr
 **ffmpeg.wasm:**
 - **Kaip veikia:** paketinis įrankis, ne srautinis grotuvas: `writeFile` → `exec([...])` → `readFile`
   virtualioje failų sistemoje, worker'yje. Oficialūs pavyzdžiai rezultatą rodo per Blob URL `<video>` elemente.
-- **CPU (dokumentacijos matavimas, webm → mp4):** native 5,2 s, `core` 128,8 s (0,04×), `core-mt` 60,4 s (0,08×).
-  Kadangi tai ~12–25 kartus lėčiau nei realus laikas, realaus laiko grojimui netinka (išvesta iš šių
-  skaičių; pati dokumentacija to tiesiai nesako).
+- **CPU (dokumentacijos matavimas, webm → mp4 transkodavimas):** native ffmpeg 5,2 s, `core` 128,8 s (0,04×),
+  `core-mt` 60,4 s (0,08×) – t. y. ~12–25 kartus lėčiau nei **native ffmpeg**, programinis, CPU ir atminties
+  imlus. Realaus laiko grojimui netinka (išvesta iš šių skaičių ir paketinio API; dokumentacija to tiesiai
+  nesako, vien dekodavimo greitis nematuotas).
+- **A/V sinchronizacija ir palaikymas:** grojimo ir sinchronizacijos nėra – tai ne grotuvas. Naršyklių
+  palaikymas – kur yra WASM ir Web Worker; kelių gijų versijai – `SharedArrayBuffer` (Chrome 68, Firefox 79,
+  Safari 15.2) su COOP/COEP.
 - **Ribos:** `ffmpeg-core.wasm` – 32,2 MB (@ffmpeg/core 0.12.10). Kelių gijų versijai reikia
   `SharedArrayBuffer`, t. y. COOP/COEP antraščių. Įvesties failai – iki 2 GB. Tinklo lizdų nėra (RTSP
   negalimas).
@@ -153,8 +158,11 @@ Atskirai demo veikimas išmatuotas trijuose varikliuose (žr. [patikrą](#patikr
     a media element“. Apėjimas – nutildytas `<audio>` elementas, t. y. būtent tai, ko norime išvengti.
   - Ar Chrome perduoda nuotolinį vaizdą į `MediaStreamTrackProcessor` be prijungto rodinio, ir ar kadrai
     pasiekia transformaciją be „sink“, nepatikrinta.
-- **Latencija:** mažiausia, nes protokolas sukurtas realiam laikui. Bet A/V sinchronizacijos naršyklė
-  nebeatlieka, kai kadrus ištraukiate patys (nepatikrinta).
+- **Latencija:** protokolas sukurtas realiam laikui, todėl tikėtina mažiausia iš visų (išvesta; skaičius
+  nepatikrintas). Naršyklės lūpų sinchronizacija taikoma tik jos pačios rodiniams – ištraukus kadrus patiems,
+  sinchronizacija vėl jūsų (nepatikrinta).
+- **CPU ir kodekai:** dekoduoja naršyklės WebRTC dekoderis (aparatinis ar ne – priklauso nuo naršyklės ir
+  kodeko); konkretūs kodekų sąrašai ir aparatinis dekodavimas šiame tyrime nepatikrinti.
 - **Kaina:** sudėtingiausia serverio pusė (WebRTC stekas Node'e, TURN už NAT).
 
 ### Bendros ribos visiems „canvas + Web Audio“ būdams
@@ -173,16 +181,19 @@ Atskirai demo veikimas išmatuotas trijuose varikliuose (žr. [patikrą](#patikr
   `navigator.wakeLock.request('screen')`: Chrome 84, Firefox 126, Safari 16.4, iOS 18.4. Demo tai daro.
 - **Fono kortelė:** `requestAnimationFrame` paslėptoje kortelėje sustoja, o garsas groja toliau. Grįžus vaizdas
   turi pasivyti, ir dekoderis tuo metu gali būti atlaisvintas.
-- **Tai ne apsauga nuo kopijavimo.** Srautas matomas DevTools, kadrai paimami iš canvas. DRM (EME) veikia tik
-  su media elementu, todėl šis kelias DRM neturi visai.
-- **Prarandama tai, ką `<video>` duoda nemokamai:** valdikliai, subtitrai, prieinamumas, PiP, AirPlay
-  ir Chromecast, naršyklės buferizavimas ir persukimas.
+- **Tai ne apsauga nuo kopijavimo.** Srautas matomas DevTools, kadrai paimami iš canvas. DRM (EME) yra
+  media elemento plėtinys (`HTMLMediaElement.setMediaKeys`), todėl šis kelias DRM neturi (išvesta iš EME API
+  formos).
+- **Prarandama tai, ką `<video>` duoda nemokamai** (išvesta – tai media elemento funkcijos, atskirai
+  netikrinta): valdikliai, subtitrai, prieinamumas, PiP, AirPlay ir Chromecast, naršyklės buferizavimas ir
+  persukimas.
 
 ### Rekomendacija demo'ui
 
 **WebCodecs `VideoDecoder` + canvas, garsas kaip PCM per Web Audio** – šis būdas įgyvendintas 2 dalyje:
 - Geriausiai tenkina visus reikalavimus: nėra media elemento, laikas valdomas µs žymėmis,
-  dekodavimas aparatinis, H.264 kokybė, veikia visose trijose stalinių kompiuterių naršyklėse (išmatuota).
+  dekodavimas aparatinis, H.264 kokybė; demo išmatuotas trijuose varikliuose (Chrome, Firefox ir WebKit
+  Playwright buildai, macOS).
 - PCM garsas apeina `AudioDecoder`, kurio Safari neturėjo iki 26 versijos, o Firefox Android neturi išvis.
 - Pagal tyrimą demo atkuria atlaisvintą dekoderį, pasiveja grįžus į kortelę ir laiko ekraną budrų
   per Wake Lock.
@@ -316,7 +327,8 @@ Kitas šaltinis:
 ```bash
 # failas: įdėkite į ./media (konteineryje tai /app/media)
 SRC=/app/media/mano-video.mp4 docker compose up -d
-# URL (http/https/rtmp/rtsp; file: ir kiti vietiniai protokolai URL režime uždrausti)
+# URL (file: ir kiti vietiniai protokolai URL režime uždrausti). Išbandyta: http:// MP4 ir http:// HLS (m3u8);
+# https, rtmp ir rtsp leidžiami, bet nebandyti.
 SRC='https://example.com/stream.m3u8' docker compose up -d
 # grąžinti testinį failą
 docker compose up -d   # SRC tuščias
@@ -372,7 +384,7 @@ Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai
 
 | Naršyklė | Patikros | Vaizdo nuokrypis nuo garso (vid.) | Išmesta kadrų | Laikrodis | Wake Lock |
 |---|---|---|---|---|---|
-| Google Chrome 158 | 22/22 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
+| Google Chrome 158 | 22/22 (+„Iš naujo“ 23/23) | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
 | Firefox 159 (Playwright build) | 22/22 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
 | WebKit 27.2 (Playwright build, Safari variklis) | 22/22 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
 
@@ -382,7 +394,16 @@ visose naršyklėse stovėjo (0,0 ms per 2 s), serveris sustabdė srautą (0 KB)
 nedarė. Po 12 s pauzės, imituoto dekoderio atlaisvinimo ir 4 s sustabdyto atvaizdavimo (imituojama paslėpta
 kortelė, nes headless režime kortelė visada „visible“) vaizdas tęsėsi, o nuokrypis grįžo į kelių ms ribas.
 Atskirai patikrinta su `npm start` (be Docker): URL šaltinis (`http://…/mid.mp4`) su pabaigos apdorojimu
-(20 s failas, nupiešti 481 kadras, `VERIFY_TO_END=1` 23/23), šaltinis tik su vaizdu ir šaltinis tik su garsu.
+(20 s failas, nupiešti 481 kadras, `VERIFY_TO_END=1`), HLS šaltinis (`http://…/index.m3u8`, 3 segmentai),
+`LOOP=1` su 3 s failu (laikrodis perėjo 7,8 s, laiko žymės per kilpos ribą tolydžios – 0 persiderinimų),
+šaltinis tik su vaizdu ir šaltinis tik su garsu.
+
+**A/V sinchronizacija objektyviai** – `npm run check-sync` prisijungia prie serverio kaip klientas, surenka
+8 s siunčiamo srauto, ffmpeg randa kadrus su balta juosta, Goertzel filtras – 1760 Hz pyptelėjimų pradžias PCM
+sraute. Rezultatas: 9 sekundės, `garsas − vaizdas` nuo −3,2 iki +1,3 ms (matavimo langas 5 ms, kadras 33 ms).
+Klientas abu groja pagal tas pačias PTS, todėl žiūrovo pusėje lieka tik išvesties vėlavimo įvertinimo
+(`getOutputTimestamp`) paklaida – ją galima patikrinti tik tikrais garsiakalbiais: juosta ir pyptelėjimas
+turi sutapti akiai ir ausiai.
 WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje Safari ir mobiliuosiuose
 įrenginiuose demo nebandytas.
 
