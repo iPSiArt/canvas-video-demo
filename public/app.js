@@ -44,6 +44,9 @@ const stats = (window.__demo = {
   dropped: 0,
   dropLog: [],
   skippedBeforeKey: 0,
+  skippedCatchUp: 0,
+  decoderResets: 0,
+  wakeLock: false,
   decodeQueue: 0,
   frameQueue: 0,
   encodedQueue: 0,
@@ -138,6 +141,10 @@ function newSession() {
     configuring: false,
     flushed: false,
     gotKey: false,
+    decoderConfig: null,
+    recoveries: 0,
+    gop: [],
+    lastOutTs: -Infinity,
     encoded: [],
     frames: [],
     current: null,
@@ -163,7 +170,7 @@ function start() {
   Object.assign(stats, {
     state: 'jungiamasi', decoded: 0, drawn: 0, dropped: 0, dropLog: [], skippedBeforeKey: 0, audioPackets: 0,
     audioDropped: 0, audioResyncs: 0, rebuffers: 0, bytes: 0, kbps: 0, avDriftMs: null, avDriftAvgMs: null,
-    clockMs: null, lastPts: null, error: '',
+    clockMs: null, lastPts: null, error: '', skippedCatchUp: 0, decoderResets: 0,
   });
   errorBox.hidden = true;
   overlay.textContent = 'Jungiamasi…';
@@ -259,14 +266,9 @@ async function configureVideo(avcC) {
     const support = await VideoDecoder.isConfigSupported(config);
     if (!support.supported) throw new Error(`Naršyklė nepalaiko ${codec} dekodavimo per WebCodecs`);
     if (sess !== S) return;
-    if (!sess.decoder) {
-      sess.decoder = new VideoDecoder({
-        output: (frame) => onFrame(sess, frame),
-        error: (e) => sess === S && showError(`VideoDecoder: ${e.message}`),
-      });
-      sess.decoder.addEventListener('dequeue', () => sess === S && pump());
-    }
-    sess.decoder.configure(config);
+    sess.decoderConfig = config;
+    if (!sess.decoder || sess.decoder.state === 'closed') createDecoder(sess);
+    else sess.decoder.configure(config);
   } catch (e) {
     showError(e.message);
   } finally {
@@ -275,16 +277,59 @@ async function configureVideo(avcC) {
   pump();
 }
 
+function createDecoder(sess) {
+  const dec = new VideoDecoder({
+    output: (frame) => onFrame(sess, frame),
+    error: (e) => {
+      if (sess !== S) return;
+      // Naršyklė gali atlaisvinti neaktyvų ar paslėptos kortelės dekoderį (WebCodecs „codec reclamation“,
+      // QuotaExceededError). Tada sukuriam naują ir paduodam GOP nuo paskutinio raktinio kadro.
+      if (sess.recoveries < 5) recoverDecoder(sess, e);
+      else showError(`VideoDecoder: ${e.message}`);
+    },
+  });
+  dec.addEventListener('dequeue', () => sess === S && pump());
+  dec.configure(sess.decoderConfig);
+  sess.decoder = dec;
+}
+
+function recoverDecoder(sess, e) {
+  sess.recoveries++;
+  stats.decoderResets++;
+  console.warn('[demo] VideoDecoder atkuriamas:', e.name, e.message);
+  sess.encoded = sess.gop.concat(sess.encoded);
+  sess.gop = [];
+  sess.gotKey = false;
+  sess.flushed = false;
+  createDecoder(sess);
+  pump();
+}
+
 function pump() {
   const sess = S;
   const dec = sess?.decoder;
   if (!dec || dec.state !== 'configured') return;
+  // Pasivijimas: jei koduotoje eilėje yra raktinis kadras, kurio laikas jau atėjo (pvz. grįžus į
+  // paslėptą kortelę, kur rAF nebuvo kviečiamas), visa, kas prieš jį, praleidžiama.
+  const nowMs = mediaNowMs();
+  if (nowMs !== null) {
+    for (let i = sess.encoded.length - 1; i > 0; i--) {
+      if (sess.encoded[i].key && sess.encoded[i].ts <= nowMs) {
+        stats.skippedCatchUp += i;
+        sess.encoded.splice(0, i);
+        break;
+      }
+    }
+  }
   while (sess.encoded.length && dec.decodeQueueSize < MAX_DECODE_QUEUE && sess.frames.length < MAX_FRAME_QUEUE) {
     const c = sess.encoded.shift();
     if (!sess.gotKey) {
       if (!c.key) { stats.skippedBeforeKey++; continue; }
       sess.gotKey = true;
     }
+    // GOP buferis: paketai nuo paskutinio raktinio kadro, kad atkūrus dekoderį būtų galima tęsti be tarpo.
+    if (c.key) sess.gop = [c];
+    else sess.gop.push(c);
     dec.decode(new EncodedVideoChunk({ type: c.key ? 'key' : 'delta', timestamp: Math.round(c.ts * 1000), data: c.data }));
   }
   if (sess.eos && !sess.encoded.length && !sess.flushed) {
@@ -295,6 +340,9 @@ function pump() {
 
 function onFrame(sess, frame) {
   if (sess !== S) { frame.close(); return; }
+  // Po dekoderio atkūrimo GOP perdekoduojamas – jau turėtus kadrus išmetam.
+  if (frame.timestamp <= sess.lastOutTs) { frame.close(); return; }
+  sess.lastOutTs = frame.timestamp;
   stats.decoded++;
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
@@ -435,8 +483,10 @@ function render(nowMs) {
 }
 
 const rmsBuf = new Float32Array(1024);
+let renderFrozenUntil = 0; // tik testams: imituoja paslėptą kortelę, kur rAF nekviečiamas
 function tick() {
   requestAnimationFrame(tick);
+  if (performance.now() < renderFrozenUntil) return;
   if (S) {
     maybeStart();
     pump();
@@ -496,6 +546,30 @@ volume.addEventListener('input', () => {
   if (gainNode) gainNode.gain.value = Number(volume.value);
 });
 
+// Ekrano budrumas: <video> naršyklės laiko ekraną įjungtą pačios, canvas puslapiui reikia Wake Lock API.
+let wakeLock = null;
+let wakeLockBusy = false;
+async function syncWakeLock() {
+  if (!('wakeLock' in navigator) || wakeLockBusy) return;
+  const want = !!S && S.base !== null && !S.userPaused && !S.ended && document.visibilityState === 'visible';
+  if (want === !!wakeLock) return;
+  wakeLockBusy = true;
+  try {
+    if (want) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; stats.wakeLock = false; });
+    } else {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch {
+    // Pvz. puslapis nematomas, naršyklė be ekrano ar vartotojas uždraudė – grojimui tai netrukdo.
+  } finally {
+    wakeLockBusy = false;
+    stats.wakeLock = !!wakeLock;
+  }
+}
+
 let lastBytes = 0;
 const fmt = (v, d = 0) => (v === null || v === undefined ? '–' : Number(v).toFixed(d));
 setInterval(() => {
@@ -504,6 +578,7 @@ setInterval(() => {
 }, 1000);
 
 setInterval(() => {
+  syncWakeLock();
   const rows = [
     ['Būsena', stats.state],
     ['Šaltinis', stats.src || '–'],
@@ -517,6 +592,8 @@ setInterval(() => {
     ['Srautas', `${fmt(stats.kbps)} kbit/s`],
     ['Laikrodžio šaltinis', stats.clockSource || '–'],
     ['Perbuferizavimai', String(stats.rebuffers)],
+    ['Pasivijimas: praleista paketų / dekoderio atkūrimai', `${stats.skippedCatchUp} / ${stats.decoderResets}`],
+    ['Ekrano budrumas (Wake Lock)', stats.wakeLock ? 'taip' : 'ne'],
   ];
   $('stats').replaceChildren(...rows.map(([k, v]) => {
     const div = document.createElement('div');
@@ -528,5 +605,18 @@ setInterval(() => {
     return div;
   }));
 }, 250);
+
+// Testų kabliukas (scripts/verify.mjs): imituoja naršyklės atlaisvintą dekoderį.
+window.__demoTest = {
+  simulateReclaim() {
+    if (!S?.decoder) return false;
+    S.decoder.close();
+    recoverDecoder(S, new DOMException('Imituotas atlaisvinimas', 'QuotaExceededError'));
+    return true;
+  },
+  freezeRender(ms) {
+    renderFrozenUntil = performance.now() + ms;
+  },
+};
 
 checkSupport();

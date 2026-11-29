@@ -7,7 +7,222 @@ groja per Web Audio. Naršyklei tai yra puslapis su animuota drobe ir garso graf
 Dokumente dvi dalys: [tyrimas](#1-tyrimas-būdų-palyginimas) (penkių būdų palyginimas ir rekomendacija) ir
 [techninis pavyzdys](#2-techninis-pavyzdys) (veikiantis Node serveris + klientas, paleidimas, patikra).
 
-<!-- TYRIMAS -->
+## 1. Tyrimas: būdų palyginimas
+
+Duomenys surinkti 2026-11-29 iš gyvų šaltinių, ne iš atminties:
+- naršyklių palaikymas – `@mdn/browser-compat-data` 8.1.11 (išleista 2026-11-26; tuo metu
+  naujausios versijos: Chrome/Edge 158, Firefox 161, Safari 27.2);
+- kodekų sąrašai ir variklių elgsena – WebKit, Firefox ir Chromium šaltinis (`main` šaka);
+- projektų būklė – GitHub ir npm.
+
+Kur faktas ne patikrintas, o išvestas, parašyta „(išvesta)“; kur nepavyko patikrinti – „(nepatikrinta)“.
+Atskirai demo veikimas išmatuotas trijuose varikliuose (žr. [patikrą](#patikra)).
+
+### Suvestinė
+
+| | JSMpeg | **WebCodecs + canvas** | Broadway / ffmpeg.wasm | MJPEG kadrai per WS | WebRTC + canvas |
+|---|---|---|---|---|---|
+| Vaizdo kodekai | tik MPEG-1 (+ MP2 garsas) | H.264, VP8, VP9, AV1, HEVC (pagal naršyklę) | Broadway: tik H.264 Baseline; ffmpeg.wasm: beveik viskas, bet paketiniu režimu | JPEG/WebP (atskiri kadrai) | VP8/VP9/H.264/AV1 per RTP |
+| Dekodavimas | programinis, WASM, pagrindinėje gijoje | aparatinis, kai yra | programinis (WASM / asm.js) | naršyklės paveikslėlių dekoderis | naršyklės WebRTC dekoderis |
+| Latencija | README teigia „~50 ms“ (jų teiginys, ne matavimas) | priklauso nuo GOP, B kadrų ir jūsų buferio | Broadway nepatikrinta; ffmpeg.wasm netinka realiam laikui (išvesta) | maža: nėra GOP ir kadrų perrikiavimo | mažiausia (sukurta realiam laikui) |
+| A/V sinchronizacija | srautiniu režimu laiko žymės ignoruojamos | savo: µs laiko žymės + garso laikrodis | nėra, viską darote patys | savo, paprasta | savo, kai kadrus ištraukiate patys (nepatikrinta) |
+| Palaikymas | „bet kuri moderni naršyklė“ | Chrome/Edge 94+, Firefox 130+ (stalinis), Safari 16.4+; **Firefox Android – ne** | plačiai (tik WASM) | plačiausias: `createImageBitmap` Chrome 50, Firefox 42, Safari 15 | `MediaStreamTrackProcessor`: Chrome 94 (dalinis), Safari 18 (tik worker, tik vaizdas), Firefox – ne |
+| Be media elemento? | **taip** | **taip** | Broadway taip; ffmpeg.wasm pavyzdžiai baigiasi `<video>` | **taip** | **ne visada** (Chrome nuotolinis garsas be media elemento tylus) |
+| Projekto būklė | paskutinis commit 2022-09-20 | naršyklių standartas | Broadway paskutinis commit 2022-07-24; ffmpeg.wasm main 2025-09-17 | – | standartas |
+
+### 1.1 JSMpeg (MPEG-1 per WebSocket + WASM dekoderis)
+
+- **Kaip veikia:**
+  - ffmpeg išveda `-f mpegts` su `mpeg1video` ir `mp2`;
+  - WebSocket relė siunčia srautą;
+  - JSMpeg demultipleksuoja ir dekoduoja WASM (yra JS atsarginis variantas);
+  - vaizdas piešiamas per WebGL (YCbCr → RGB GPU'e) arba Canvas2D, garsas – `AudioContext`
+    `createBufferSource` gabalais.
+- **Latencija:** README teigia „~50 ms“ per WebSocket. Tai jų pačių teiginys. Taip pat: USB kamera
+  prideda ~180 ms, o garsas TS sraute gali pridėti „considerable latency“ (sprendimas – du ffmpeg procesai).
+- **CPU:** programinis dekodavimas pagrindinėje gijoje, `requestAnimationFrame` cikle. Fone esančioje
+  kortelėje rAF sustoja, todėl sustoja ir dekodavimas (išvesta).
+  - README: 720p30 veikia iPhone 5S, 720p „okay-ish“ prie 2 Mbit/s, kompiuteryje 1080p prie 10 Mbit/s.
+  - Rekomenduoja ne daugiau 960×540 ir 2 Mbit/s.
+- **Kodekai:** tik MPEG-TS, MPEG-1 video ir MP2. „Does not handle B-Frames correctly“ (`-bf 0`), plotis turi
+  būti lyginis. MPEG-1 kokybė tam pačiam bitų srautui gerokai prastesnė nei H.264 (išvesta iš kodekų kartos).
+- **A/V sinchronizacija:** srautiniu režimu „immediately decodes everything it has, ignoring video and audio
+  timestamps altogether“.
+  - Garsas, atsiliekantis daugiau nei 0,25 s, išmetamas.
+  - Buferizuotas režimas su tikslia sinchronizacija „is conceivable, but currently not implemented“.
+  - Statinio failo režimu vaizdas derinamas prie garso.
+- **Palaikymas:** reikia tik WebSocket, canvas/WebGL, Web Audio ir (nebūtinai) WASM, todėl veikia ir ten, kur
+  WebCodecs nėra (Firefox Android, senesnė Safari). iOS garsą reikia „atrakinti“ vartotojo gestu.
+- **Ribos:** projektas faktiškai nebeprižiūrimas (paskutinis commit 2022-09-20, išleistų versijų nėra; npm
+  paketą `jsmpeg` 1.0.0 skelbė kitas autorius). Aktyvi apvalkalo šaka – `@cycjimmy/jsmpeg-player` 7.0.0.
+- **Media elementas:** nenaudojamas – tik `<canvas>` ir `AudioContext`.
+
+### 1.2 WebCodecs VideoDecoder + canvas
+
+- **Kaip veikia:**
+  - per WebSocket ateina užkoduoti paketai su laiko žymėmis;
+  - vaizdas: `EncodedVideoChunk` → `VideoDecoder` → `VideoFrame` → `drawImage` / WebGL `texImage2D` /
+    WebGPU → `frame.close()`;
+  - garsas: `AudioDecoder` → `AudioData` → Web Audio. Žalią PCM galima groti tiesiai per Web Audio be
+    `AudioDecoder`.
+- **Bitų srauto taisyklės (kodekų registras):** H.264 su `description` yra avcC formatas, be jo – Annex B.
+  AAC be `description` yra ADTS. PCM kodų eilutės: `pcm-u8/s16/s24/s32/f32`.
+- **Latencija:** priklauso nuo dizaino, ne nuo API: GOP, B kadrų, `optimizeForLatency` užuominos,
+  jūsų buferio ir `outputLatency`. Bendro skaičiaus nėra.
+- **CPU:** aparatinis dekodavimas, kai jis yra. `hardwareAcceleration` – tik užuomina, kurią naršyklė
+  gali ignoruoti.
+- **Kodekai (registras):** vaizdas av01, avc1/avc3, hev1/hvc1, vp8, vp09; garsas flac, mp3, mp4a (AAC),
+  opus, vorbis, ulaw, alaw, pcm-*. MPEG-1/MP2 nėra.
+  - **Safari** (WebKit `main`): vp8, `avc1.` (ne avc3), VP9 profilis 0, HEVC (Apple platformose įjungta).
+    AV1 – tik už „preview“ nustatymo, išjungto pagal nutylėjimą. Garsas: AAC, mp3, opus, flac, vorbis, alaw,
+    ulaw, pcm.
+  - **Firefox** (`main`): av01, vp8, vp09, avc1/avc3; HEVC tik Nightly.
+  - **Chrome:** H.264, VP8, VP9, AV1, HEVC (priklauso nuo platformos).
+- **A/V sinchronizacija:** visiškai savo. Kadrai ir garsas turi µs laiko žymes, pagrindinis laikrodis –
+  garso kontekstas (`currentTime` / `getOutputTimestamp`), rodomas naujausias kadras, kurio laikas jau atėjo.
+- **Palaikymas (BCD):**
+  - `VideoDecoder`: Chrome/Edge 94, Firefox 130, Safari ir iOS 16.4. **Firefox Android – ne**: Bugzilla
+    1746557 tebėra atvira, 2025-04-30 komentaras – „Android support is all that's left here“.
+  - `AudioDecoder`: Safari ir iOS tik nuo **26**.
+  - Reikia saugaus konteksto (`[SecureContext]`): https arba `localhost`.
+- **Ribos:**
+  - Visa santvarka (buferiai, sinchronizacija, pauzė, klaidos) – jūsų kodas.
+  - Codec palaikymą reikia tikrinti `isConfigSupported()` kiekviename įrenginyje.
+  - `VideoFrame` būtina uždaryti iš karto. Specifikacija: „failing to release them … can cause decoding
+    to stall“.
+  - Naršyklė gali atlaisvinti („reclaim“) neaktyvų (~10 s be progreso) arba paslėptos kortelės dekoderį.
+    Tada ateina `QuotaExceededError` ir dekoderį reikia atkurti nuo raktinio kadro.
+- **Media elementas:** nenaudojamas.
+
+### 1.3 Broadway.js ir ffmpeg.wasm
+
+**Broadway.js:**
+- **Kaip veikia:** Android H.264 dekoderis, sukompiliuotas Emscripten (asm.js + 133 KB `avc.wasm`).
+  YUV kadrai piešiami per WebGL arba 2D canvas, galima worker'yje.
+- **Kodekai:** tik vaizdas. README: nepalaiko „weighted prediction for P-frames and CABAC“, todėl
+  koduoti reikia su `-coder 0 -bf 0 -wpredp 0` (faktiškai Constrained Baseline).
+- **CPU:** tik programinis dekodavimas.
+- **Garsas ir A/V sinchronizacija:** garso dekoderio nėra, sinchronizacijos nėra – viską reikia rašyti patiems.
+- **Būklė:** paskutinis commit 2022-07-24, vienintelis leidimas 0.1.0 (2015). Latencija ir naršyklių
+  palaikymas dokumentacijoje neaprašyti (nepatikrinta).
+
+**ffmpeg.wasm:**
+- **Kaip veikia:** paketinis įrankis, ne srautinis grotuvas: `writeFile` → `exec([...])` → `readFile`
+  virtualioje failų sistemoje, worker'yje. Oficialūs pavyzdžiai rezultatą rodo per Blob URL `<video>` elemente.
+- **CPU (dokumentacijos matavimas, webm → mp4):** native 5,2 s, `core` 128,8 s (0,04×), `core-mt` 60,4 s (0,08×).
+  Kadangi tai ~12–25 kartus lėčiau nei realus laikas, realaus laiko grojimui netinka (išvesta iš šių
+  skaičių; pati dokumentacija to tiesiai nesako).
+- **Ribos:** `ffmpeg-core.wasm` – 32,2 MB (@ffmpeg/core 0.12.10). Kelių gijų versijai reikia
+  `SharedArrayBuffer`, t. y. COOP/COEP antraščių. Įvesties failai – iki 2 GB. Tinklo lizdų nėra (RTSP
+  negalimas).
+- **Būklė:** paskutinis `main` commit 2025-09-17, @ffmpeg/ffmpeg 0.12.15 (2025-01-07).
+
+### 1.4 MJPEG / atskiri kadrai per WebSocket + atskiras garsas
+
+- **Kaip veikia:**
+  - ffmpeg `-f image2pipe -c:v mjpeg` išveda atskirus JPEG kadrus;
+  - kiekvienas kadras siunčiamas kaip WebSocket žinutė su laiko žyme;
+  - naršyklė `createImageBitmap(Blob)` → `drawImage` → `bitmap.close()`;
+  - garsas atskirai: PCM (arba Opus/AAC per `AudioDecoder`) į Web Audio.
+  - WebCodecs `ImageDecoder` būtų alternatyva, bet Safari jį turi tik 27.3 beta.
+- **Latencija:** maža – nėra GOP ir kadrų perrikiavimo; lieka tinklas, dekodavimas ir jūsų buferis
+  (skaičius nepatikrintas).
+- **CPU ir pralaidumas:** ar paveikslėlių dekodavimas aparatinis, nepatikrinta. Pralaidumas didelis (kiekvienas
+  kadras – pilnas JPEG), tai gerai lokaliai, blogai per internetą. Firefox WebSocket žinutę riboja 16 MB.
+- **A/V sinchronizacija:** paprasta, savo: kiekvienas kadras turi laiko žymę, lyginama su garso laikrodžiu.
+- **Palaikymas:** plačiausias iš savadarbių būdų – `createImageBitmap` Chrome 50, Firefox ir Firefox Android
+  42, Safari 15. Tinka atsarginiam variantui ten, kur nėra WebCodecs.
+- **Media elementas:** nenaudojamas.
+
+### 1.5 WebRTC su canvas
+
+- **Kaip veikia:**
+  - Node serveris turi būti pilnas WebRTC dalyvis: ICE/DTLS/SRTP ir signalizacija.
+  - Naršyklėje kadrai išimami per `MediaStreamTrackProcessor` (gaunami dekoduoti `VideoFrame`) arba per
+    `RTCRtpScriptTransform`.
+  - `RTCRtpScriptTransform` duoda **užkoduotus** `RTCEncodedVideoFrame`, ne `VideoFrame`. Juos dar reikia
+    dekoduoti per WebCodecs.
+- **Palaikymas:**
+  - `MediaStreamTrackProcessor`: Chrome 94 (BCD – dalinis: pasiekiamas `Window`, ne worker'yje);
+    Safari 18 – tik worker'yje ir tik vaizdui; Firefox – nėra.
+  - `RTCRtpScriptTransform`: Chrome 141, Firefox 117, Safari 15.4.
+- **Media elementas – patikimai be jo neišeina:**
+  - Chrome nuotolinis WebRTC garsas per `createMediaStreamSource` yra tylus, jei srautas nepriskirtas media
+    elementui. Klaida [crbug 40094084](https://issues.chromium.org/issues/40094084) (buvusi 933677) atidaryta
+    2019 m. ir tebėra neišspręsta. Kūrėjai: „It is a known issue that remote streams have to be assigned to
+    a media element“. Apėjimas – nutildytas `<audio>` elementas, t. y. būtent tai, ko norime išvengti.
+  - Ar Chrome perduoda nuotolinį vaizdą į `MediaStreamTrackProcessor` be prijungto rodinio, ir ar kadrai
+    pasiekia transformaciją be „sink“, nepatikrinta.
+- **Latencija:** mažiausia, nes protokolas sukurtas realiam laikui. Bet A/V sinchronizacijos naršyklė
+  nebeatlieka, kai kadrus ištraukiate patys (nepatikrinta).
+- **Kaina:** sudėtingiausia serverio pusė (WebRTC stekas Node'e, TURN už NAT).
+
+### Bendros ribos visiems „canvas + Web Audio“ būdams
+
+- **Autoplay neapeinamas.** `AudioContext`, sukurtas be vartotojo gesto, lieka „suspended“ (Chrome,
+  Safari, Firefox `AutoplayPolicy`). Garsui reikia paspaudimo, kaip ir `<video>` su garsu.
+- **Naršyklė vis tiek žino, kad groja garsas.** Firefox rodo kortelės garso indikatorių ir Web Audio
+  atveju (tai tikrina jų testas). Chrome indikatorius sekamas pagal garso srautus, ne elementus (išvesta iš
+  `AudioStreamMonitor`). Safari – nepatikrinta.
+- **Media Session (užrakinto ekrano ir klaviatūros mygtukai)** Web Audio puslapiams veikia skirtingai:
+  - Chrome aktyvuoja, kai `AudioContext` girdimas.
+  - Safari reikia `navigator.audioSession.type = "playback"`.
+  - Firefox to dar nedaro (bug 2067534 pataisyta, tikslas – 163 versija; dabartinė – 161).
+- **Ekranas gali užmigti.** Visi trys varikliai ekraną budrų laiko tik grojant `<video>` (Chromium
+  `VideoWakeLock`, Firefox `HTMLVideoElement`, WebKit `HTMLMediaElement`). Canvas puslapiui reikia
+  `navigator.wakeLock.request('screen')`: Chrome 84, Firefox 126, Safari 16.4, iOS 18.4. Demo tai daro.
+- **Fono kortelė:** `requestAnimationFrame` paslėptoje kortelėje sustoja, o garsas groja toliau. Grįžus vaizdas
+  turi pasivyti, ir dekoderis tuo metu gali būti atlaisvintas.
+- **Tai ne apsauga nuo kopijavimo.** Srautas matomas DevTools, kadrai paimami iš canvas. DRM (EME) veikia tik
+  su media elementu, todėl šis kelias DRM neturi visai.
+- **Prarandama tai, ką `<video>` duoda nemokamai:** valdikliai, subtitrai, prieinamumas, PiP, AirPlay
+  ir Chromecast, naršyklės buferizavimas ir persukimas.
+
+### Rekomendacija demo'ui
+
+**WebCodecs `VideoDecoder` + canvas, garsas kaip PCM per Web Audio** – šis būdas įgyvendintas 2 dalyje:
+- Geriausiai tenkina visus reikalavimus: nėra media elemento, laikas valdomas µs žymėmis,
+  dekodavimas aparatinis, H.264 kokybė, veikia visose trijose stalinių kompiuterių naršyklėse (išmatuota).
+- PCM garsas apeina `AudioDecoder`, kurio Safari neturėjo iki 26 versijos, o Firefox Android neturi išvis.
+- Pagal tyrimą demo atkuria atlaisvintą dekoderį, pasiveja grįžus į kortelę ir laiko ekraną budrų
+  per Wake Lock.
+
+Atmesta:
+- **JSMpeg** – be media elemento, bet MPEG-1 kokybė, srautiniu režimu ignoruoja laiko žymes,
+  dekoduoja pagrindinėje gijoje, nebeprižiūrimas nuo 2022 m. Tiktų tik tada, kai būtinai reikia senų
+  naršyklių ar Firefox Android ir kokybė nesvarbi.
+- **Broadway** – nebeprižiūrimas, tik Baseline, be garso.
+- **ffmpeg.wasm** – 32 MB paketinis įrankis, ne grotuvas.
+- **WebRTC** – per sudėtingas, o Chrome garsui vis tiek reikia media elemento.
+- **MJPEG** – geras **atsarginis variantas** Firefox Android ir kitoms naršyklėms be WebCodecs: tas pats
+  protokolas, tik vietoje H.264 kadrų JPEG ir `createImageBitmap`.
+
+Kitas žingsnis produkcijai, jei prireiktų:
+- `VideoDecoder` perkelti į worker'į, garsą – į `AudioWorklet` ring buferį (kaip siūlo specifikacijos
+  gerosios praktikos);
+- PCM pakeisti Opus;
+- pridėti JPEG atsarginį kelią.
+
+### Šaltiniai
+
+- Naršyklių palaikymas: [@mdn/browser-compat-data 8.1.11](https://www.npmjs.com/package/@mdn/browser-compat-data)
+- WebCodecs: [specifikacija](https://w3c.github.io/webcodecs/) (VideoFrame uždarymas, „codec reclamation“),
+  [kodekų registras](https://w3c.github.io/webcodecs/codec_registry.html)
+- Safari: [16.4 naujovės](https://webkit.org/blog/13966/webkit-features-in-safari-16-4/),
+  [26 leidimo pastabos](https://developer.apple.com/documentation/safari-release-notes/safari-26-release-notes),
+  [WebKit WebCodecsVideoDecoder.cpp](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/Modules/webcodecs/WebCodecsVideoDecoder.cpp)
+- Firefox Android WebCodecs: [Bugzilla 1746557](https://bugzilla.mozilla.org/show_bug.cgi?id=1746557)
+- Chrome WebRTC garsas per Web Audio: [crbug 40094084](https://issues.chromium.org/issues/40094084)
+- Autoplay: [Chrome](https://developer.chrome.com/blog/autoplay),
+  [Web Audio spec](https://webaudio.github.io/web-audio-api/),
+  [Firefox AutoplayPolicy.cpp](https://github.com/mozilla-firefox/firefox/blob/main/dom/media/autoplay/AutoplayPolicy.cpp)
+- Media Session Web Audio puslapiams: [w3c/mediasession#378](https://github.com/w3c/mediasession/issues/378),
+  [Bugzilla 2067534](https://bugzilla.mozilla.org/show_bug.cgi?id=2067534)
+- Ekrano budrumas: [Chromium video_wake_lock.cc](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/html/media/video_wake_lock.cc),
+  [Firefox HTMLVideoElement.cpp](https://github.com/mozilla-firefox/firefox/blob/main/dom/media/mediaelement/HTMLVideoElement.cpp),
+  [WebKit HTMLMediaElement.cpp](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/html/HTMLMediaElement.cpp)
+- Projektai: [phoboslab/jsmpeg](https://github.com/phoboslab/jsmpeg), [mbebenita/Broadway](https://github.com/mbebenita/Broadway),
+  [ffmpegwasm/ffmpeg.wasm](https://github.com/ffmpegwasm/ffmpeg.wasm)
 
 ## 2. Techninis pavyzdys
 
@@ -58,6 +273,12 @@ kas 200 ms `{"type":"clock","t":<ms>}`.
   (`resume()`) laikrodis tęsiasi nuo tos pačios vietos, šuolio nėra.
 - Kai garso rezervas nukrenta žemiau 30 ms (tinklas nespėja), kontekstas sustabdomas iki 300 ms
   rezervo (perbuferizavimas), kad vaizdas ir garsas neišsiskirtų.
+- Pasivijimas: jei koduotoje eilėje yra raktinis kadras, kurio laikas jau atėjo (pvz. grįžus į paslėptą
+  kortelę, kur `requestAnimationFrame` nebuvo kviečiamas, o garsas grojo), viskas iki jo praleidžiama.
+- Dekoderio atkūrimas: naršyklė gali atlaisvinti neaktyvų ar paslėptos kortelės dekoderį
+  (`QuotaExceededError`). Klientas laiko paketus nuo paskutinio raktinio kadro (GOP), sukuria naują
+  `VideoDecoder` ir paduoda juos iš naujo; jau turėti kadrai išmetami.
+- Grojant prašoma `navigator.wakeLock.request('screen')`, kad ekranas neužmigtų (tai `<video>` daro savaime).
 
 **Srauto valdymas.** ffmpeg leidžiamas be `-re`. Serveris skaito ffmpeg stdout tik tol, kol paskutinio
 išsiųsto paketo PTS yra ne daugiau kaip `MAX_LEAD_MS` (1500) priekyje kliento laikrodžio arba kol
@@ -139,7 +360,9 @@ saugų kontekstą ir `avc1.42c01f` palaikymą; ar kadrai piešiami ir canvas kei
 nuotraukos); ar garsas ne tylus (`AnalyserNode` RMS); vaizdo nuokrypį nuo garso laikrodžio; ar pauzė
 užšaldo laikrodį ir serveris sustabdo srautą; ar tęsiant laikrodis nešoka; ar nesukurtas joks
 `<video>`/`<audio>` (tikrinamas DOM ir perimami `createElement`/`new Audio`); ar uždarius puslapį serveryje
-nelieka sesijos ir ffmpeg. `VERIFY_TO_END=1` papildomai laukia šaltinio pabaigos. Rezultatai:
+nelieka sesijos ir ffmpeg. Taip pat: 12 s pauzė, imituotas dekoderio atlaisvinimas
+(`window.__demoTest.simulateReclaim()`) ir 4 s sustabdytas atvaizdavimas (`__demoTest.freezeRender()`,
+imituoja paslėptą kortelę). `VERIFY_TO_END=1` papildomai laukia šaltinio pabaigos. Rezultatai:
 `artifacts/verify-report.json` ir ekrano nuotraukos.
 
 Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai, įdiegiami
@@ -147,17 +370,19 @@ Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai
 
 **Rezultatai (2026-11-29, macOS, headless, per `https://canvas-video-demo.test`):**
 
-| Naršyklė | Patikros | Vaizdo nuokrypis nuo garso (vid.) | Išmesta kadrų | Laikrodis |
-|---|---|---|---|---|
-| Google Chrome 158 | 18/18 | −12,8 ms | 0 | `getOutputTimestamp` |
-| Firefox 159 (Playwright build) | 18/18 | −8,0 ms | 0 | `getOutputTimestamp` |
-| WebKit 27.2 (Playwright build, Safari variklis) | 18/18 | −14,2 ms | 0 | `getOutputTimestamp` |
+| Naršyklė | Patikros | Vaizdo nuokrypis nuo garso (vid.) | Išmesta kadrų | Laikrodis | Wake Lock |
+|---|---|---|---|---|---|
+| Google Chrome 158 | 22/22 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
+| Firefox 159 (Playwright build) | 22/22 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
+| WebKit 27.2 (Playwright build, Safari variklis) | 22/22 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
 
 Neigiamas nuokrypis reiškia, kad nupieštas kadras vidutiniškai ~0,4 kadro (33 ms prie 30 fps) senesnis už tai,
 kas tuo metu girdima. Tai natūralu, nes kadras rodomas, kai jo laikas jau atėjo. Pauzės metu laikrodis
 visose naršyklėse stovėjo (0,0 ms per 2 s), serveris sustabdė srautą (0 KB), o tęsiant laikrodis šuolio
-nedarė. Atskirai patikrinta su `npm start` (be Docker): URL šaltinis (`http://…/short.mp4`) su pabaigos
-apdorojimu (8 s failas, nupiešti visi 240 kadrų), šaltinis tik su vaizdu ir šaltinis tik su garsu.
+nedarė. Po 12 s pauzės, imituoto dekoderio atlaisvinimo ir 4 s sustabdyto atvaizdavimo (imituojama paslėpta
+kortelė, nes headless režime kortelė visada „visible“) vaizdas tęsėsi, o nuokrypis grįžo į kelių ms ribas.
+Atskirai patikrinta su `npm start` (be Docker): URL šaltinis (`http://…/mid.mp4`) su pabaigos apdorojimu
+(20 s failas, nupiešti 481 kadras, `VERIFY_TO_END=1` 23/23), šaltinis tik su vaizdu ir šaltinis tik su garsu.
 WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje Safari ir mobiliuosiuose
 įrenginiuose demo nebandytas.
 
@@ -169,6 +394,10 @@ WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje S
   (arba AAC). Tada garso dekodavimas priklauso nuo naršyklės WebCodecs garso palaikymo.
 - Nėra persukimo (seek). Jį reikėtų daryti nauju ffmpeg su `-ss` ir nauju inkaru `base`.
 - Tiesioginiam URL šaltiniui pauzė sustabdo skaitymą. Ilgai pristabdžius, šaltinio serveris gali nutraukti ryšį.
+- Firefox Android neturi WebCodecs `VideoDecoder` – ten demo nerodys vaizdo (reikėtų JPEG atsarginio kelio,
+  žr. tyrimą). Safari/iOS reikia 16.4+.
+- Paslėptoje kortelėje vaizdas sustoja (rAF nekviečiamas), garsas groja; grįžus pasivejama per raktinį kadrą
+  (iki 2 s GOP).
 - Patikrinta macOS'e su Chrome, Firefox ir WebKit (Playwright) buildais. Tikroje Safari, iOS ir Android
   nebandyta.
 - Autentifikacijos nėra: serveris skirtas tik lokaliai (host režime klauso `127.0.0.1`, Docker režime

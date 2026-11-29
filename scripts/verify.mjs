@@ -104,6 +104,37 @@ try {
   check('Tęsiant kadrai vėl piešiami', r1.drawn - p2.drawn >= 30, `${r1.drawn - p2.drawn} kadrų`);
   await page.locator('#screen').screenshot({ path: `${OUT}/frame-3.png` });
 
+  // Ilga pauzė (> 10 s): spec. leidžia naršyklei atlaisvinti neaktyvų dekoderį.
+  await page.click('#play');
+  await page.waitForTimeout(12000);
+  const lp1 = await snap();
+  await page.click('#play');
+  await page.waitForTimeout(1500);
+  const lp2 = await snap();
+  check('Po 12 s pauzės vaizdas tęsiasi be klaidų', lp2.drawn - lp1.drawn >= 30 && !lp2.error,
+    `${lp2.drawn - lp1.drawn} kadrų, dekoderio atkūrimų ${lp2.decoderResets}, klaida: ${lp2.error || 'nėra'}`);
+
+  // Imituotas dekoderio atlaisvinimas grojant: atkuriama iš GOP buferio.
+  const before = await snap();
+  await page.evaluate(() => window.__demoTest.simulateReclaim());
+  await page.waitForTimeout(1500);
+  const after = await snap();
+  check('Dekoderio atkūrimas: kadrai piešiami toliau', after.decoderResets === before.decoderResets + 1 && after.drawn - before.drawn >= 30 && !after.error,
+    `${after.drawn - before.drawn} kadrų, išmesta ${after.dropped - before.dropped}, nuokrypis vid. ${after.avDriftAvgMs.toFixed(1)} ms`);
+
+  // Paslėpta kortelė: naršyklė nekviečia rAF, o WebSocket ir garsas veikia toliau. Headless režime
+  // kortelė lieka „visible“, todėl tai imituojama sustabdant atvaizdavimo ciklą 4 s.
+  const h1 = await snap();
+  await page.evaluate(() => window.__demoTest.freezeRender(4000));
+  await page.waitForTimeout(4000);
+  const h2 = await snap();
+  await page.waitForTimeout(2000);
+  const back = await snap();
+  check('Sustabdžius atvaizdavimą 4 s (kaip paslėptoje kortelėje) garsas groja', h2.audioPackets > h1.audioPackets && h2.drawn - h1.drawn <= 2,
+    `garso paketų +${h2.audioPackets - h1.audioPackets}, kadrų +${h2.drawn - h1.drawn}`);
+  check('Atnaujinus atvaizdavimą vaizdas pasiveja garsą per raktinį kadrą', back.skippedCatchUp > 0 && back.drawn - h2.drawn >= 30 && Math.abs(back.avDriftMs) < 40 && !back.error,
+    `praleista paketų ${back.skippedCatchUp}, kadrų +${back.drawn - h2.drawn}, nuokrypis ${back.avDriftMs.toFixed(1)} ms`);
+
   if (process.env.VERIFY_TO_END) {
     await page.waitForFunction(() => window.__demo.state === 'baigta', null, { timeout: 120000 });
     const e = await snap();
