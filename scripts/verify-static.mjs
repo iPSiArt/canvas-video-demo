@@ -167,6 +167,26 @@ for (const prof of PROFILES) {
       const off = await page.evaluate(() => window.__demoTest.fullscreenMode());
       await page.setViewportSize(vp);
       c('Pseudo-fullscreen horizontaliai: be pasukimo, per visą ekraną, išjungiamas', l.mode === 'pseudo' && !l.rotated && Math.abs(l.w - l.vw) <= 2 && Math.abs(l.h - l.vh) <= 2 && off === null, l);
+
+      // Telefonas pasukamas, kol pseudo-fullscreen įjungtas: vertikaliai -> horizontaliai -> vertikaliai.
+      const geo = () => page.evaluate(() => {
+        const r = document.getElementById('stage').getBoundingClientRect();
+        return { rotated: window.__demoTest.rotated(), w: Math.round(r.width), h: Math.round(r.height), vw: innerWidth, vh: innerHeight };
+      });
+      const fits = (g) => Math.abs(g.w - g.vw) <= 2 && Math.abs(g.h - g.vh) <= 2;
+      await press(page, prof, '#fullscreen');
+      await page.waitForTimeout(300);
+      const g1 = await geo();
+      await page.setViewportSize({ width: vp.height, height: vp.width });
+      await page.waitForTimeout(400);
+      const g2 = await geo();
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(400);
+      const g3 = await geo();
+      await press(page, prof, '#fullscreen');
+      await page.waitForTimeout(200);
+      c('Pasukus telefoną viso ekrano metu: pasukimas nuimamas ir grąžinamas, visada per visą ekraną',
+        g1.rotated && fits(g1) && !g2.rotated && fits(g2) && g3.rotated && fits(g3), { vertikaliai: g1, horizontaliai: g2, veleVertikaliai: g3 });
     }
 
     // Persukimas progreso juostoje: paspaudimas / bakstelėjimas 50 %.
@@ -212,6 +232,14 @@ for (const prof of PROFILES) {
         const base = (await snap(page)).positionMs;
         await page.keyboard.press('ArrowLeft');
         return Math.round(base - 5000);
+      });
+      // Keli → iš eilės (~50 ms): skaičiuojama nuo laukiamo tikslo, iš viso +15 s.
+      await seekAndCheck(page, c, 'Trys → iš eilės (+15 s)', async () => {
+        await page.evaluate(() => window.__demoTest.seek(3000));
+        await page.waitForTimeout(1500);
+        const base = (await snap(page)).positionMs;
+        for (let i = 0; i < 3; i++) { await page.keyboard.press('ArrowRight'); await page.waitForTimeout(50); }
+        return Math.round(base + 15000);
       });
       const t0 = (await snap(page)).toggles;
       await page.keyboard.press('Space');
@@ -344,7 +372,21 @@ for (const prof of PROFILES) {
   await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 150, downloadThroughput: 90_000, uploadThroughput: 50_000 });
   await page.goto(URL_, { waitUntil: 'load' });
   await page.tap('#play');
-  await page.waitForTimeout(15000);
+  await page.waitForTimeout(12000);
+  // Persukimas atgal, kol vyksta perbuferizavimas (tinklas vis dar lėtas).
+  await page.evaluate(() => window.__demoTest.probe(true));
+  await page.waitForFunction(() => window.__demo.state === 'buferizuojama', null, { timeout: 15000 });
+  const stalled = await snap(page);
+  await page.evaluate(() => window.__demoTest.probeReset());
+  await page.evaluate(() => window.__demoTest.seek(2000));
+  await page.waitForFunction(() => window.__demo.state === 'groja' && window.__demo.clockMs > 2300, null, { timeout: 20000 });
+  await page.waitForTimeout(1200);
+  const rs = await snap(page);
+  const rp = await page.evaluate(() => window.__demoTest.probeData());
+  check('Persukimas atgal perbuferizavimo metu: groja nuo tikslo sinchroniškai',
+    stalled.state === 'buferizuojama' && rs.state === 'groja' && Math.abs(rs.avDriftAvgMs) < 40 && rp.flashMismatch.length === 0 && !rs.error && rp.seekFirstFrames[0] && Math.abs(rp.seekFirstFrames[0].pts - 2000) <= 34,
+    { buvo: `${stalled.state} @ ${(stalled.clockMs / 1000).toFixed(1)} s`, dabar: `${rs.state} @ ${(rs.clockMs / 1000).toFixed(1)} s`, nuokrypisVid: +rs.avDriftAvgMs.toFixed(1), pyptelejimai: rp.beeps });
+  await page.waitForTimeout(3000);
   await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await page.waitForFunction(() => window.__demo.state === 'groja', null, { timeout: 15000 });
   await page.waitForTimeout(1500);

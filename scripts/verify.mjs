@@ -180,6 +180,52 @@ try {
     await page.keyboard.press('ArrowLeft');
     return Math.round(base - 5000);
   });
+  // Persukimas pauzės metu: tikslo kadras, lieka pauzė; tęsiant – sinchroniškai nuo tikslo.
+  await page.click('#play');
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.__demoTest.probeReset());
+  await page.evaluate(() => window.__demoTest.seek(20000));
+  await page.waitForTimeout(1500);
+  const ps = await snap();
+  const pp = await page.evaluate(() => window.__demoTest.probeData());
+  check('Persukimas pauzės metu: tikslo kadras, lieka pauzė', ps.state === 'pauzė' && !!pp.seekFirstFrames[0] && Math.abs(pp.seekFirstFrames[0].pts - pp.seekFirstFrames[0].target) <= 34 && /Tęsti/.test(await page.textContent('#play')),
+    { state: ps.state, kadras: pp.seekFirstFrames[0] });
+  await seekAndCheck(page, check, 'Tęsiant po persukimo pauzėje', async () => { await page.click('#play'); return 20000; }, { checkFirst: false });
+
+  // Greita persukimų seka: galioja paskutinis, serveryje lieka vienas ffmpeg.
+  await seekAndCheck(page, check, 'Penki persukimai iš eilės', async () => {
+    await page.evaluate(async () => {
+      for (const t of [5000, 15000, 30000, 45000]) { window.__demoTest.seek(t); await new Promise((r) => setTimeout(r, 40)); }
+      window.__demoTest.seek(35000);
+    });
+    return 35000;
+  }, { tolMs: 17 });
+  const hb = await health();
+  check('Po persukimų sekos serveryje vienas ffmpeg procesas', hb.sessions.length === 1 && hb.ffmpegProcesses === 1, { sesijos: hb.sessions.length, ffmpeg: hb.ffmpegProcesses });
+
+  // Keli → iš eilės (~50 ms): skaičiuojama nuo laukiamo tikslo, iš viso +15 s.
+  await seekAndCheck(page, check, 'Trys → iš eilės (+15 s)', async () => {
+    const base = (await snap()).positionMs;
+    for (let i = 0; i < 3; i++) { await page.keyboard.press('ArrowRight'); await page.waitForTimeout(50); }
+    return Math.round(base + 15000);
+  });
+
+  // Tarpas: lygiai vienas perjungimas, taip pat kai fokusas ant mygtuko.
+  {
+    await page.evaluate(() => document.activeElement?.blur());
+    const t0 = (await snap()).toggles;
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(300);
+    const k1 = await snap();
+    await page.focus('#play');
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(300);
+    const k2 = await snap();
+    check('Tarpas: po vieną perjungimą (ir su fokusuotu mygtuku)', k1.toggles - t0 === 1 && k1.state === 'pauzė' && k2.toggles - k1.toggles === 1 && k2.state === 'groja',
+      { pirmas: k1.state, antras: k2.state, perjungimu: k2.toggles - t0 });
+    await page.evaluate(() => document.activeElement?.blur());
+  }
+
   await seekAndCheck(page, check, 'Prie pat pabaigos', async () => { await page.evaluate((d) => window.__demoTest.seek(d - 1000), dur); return dur - 1000; }, { settleMs: 2500, expectEnd: true, tolMs: 17 });
   await seekAndCheck(page, check, 'Persukimas po pabaigos (groja vėl)', async () => { await page.evaluate(() => window.__demoTest.seek(4000)); return 4000; }, { tolMs: 17 });
 

@@ -50,6 +50,7 @@ function probeDuration() {
 const transcodeOpts = { fps: FPS, maxWidth: MAX_WIDTH, videoBitrate: VIDEO_BITRATE, loop: LOOP, protocols: URL_PROTOCOLS };
 
 const sessions = new Set();
+const ffmpegChildren = new Set(); // visi gyvi ffmpeg procesai (ir nutraukti, bet dar neišėję)
 let nextId = 1;
 
 class Session {
@@ -98,6 +99,9 @@ class Session {
     const ptsOffset = seekMs; // ffmpeg su -ss išvestį pradeda nuo 0, klientui grąžinam šaltinio laiką
     const ff = spawn(FFMPEG, ffmpegArgs(SRC, { ...transcodeOpts, seekMs }), { stdio: ['ignore', 'pipe', 'pipe'] });
     this.ff = ff;
+    ffmpegChildren.add(ff);
+    ff.once('exit', () => ffmpegChildren.delete(ff));
+    ff.once('error', () => ffmpegChildren.delete(ff));
     this.throttled = false;
     this.log(`ffmpeg pid ${ff.pid}: ${srcLabel}${seekMs ? ` nuo ${(seekMs / 1000).toFixed(2)} s` : ''}`);
     const live = () => gen === this.gen && !this.closed;
@@ -248,6 +252,7 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({
       ok: true,
       src: srcLabel,
+      ffmpegProcesses: ffmpegChildren.size,
       sessions: [...sessions].map((s) => ({ id: s.id, ffmpegPid: s.ff?.pid ?? null, throttled: s.throttled, leadMs: s.lead() })),
     }));
     return;

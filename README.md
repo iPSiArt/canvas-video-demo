@@ -318,8 +318,10 @@ fokusuoto mygtuko tarpo atleidimas sustabdomas, todėl tarpas visada perjungia l
 **Persukimas.** Grotuvo pusė abiem transportams vienoda (`seekTo` faile `public/app.js`): sustabdomi visi
 suplanuoti garso šaltiniai, uždaromi visi laukiantys kadrai, dekoderis sukuriamas iš naujo (seno dekoderio
 išvestis atmetama), laikrodžio inkaras nuimamas. Šaltinis pradeda nuo artimiausio ankstesnio raktinio kadro;
-kadrai iki tikslo T dekoduojami, bet nerodomi (kol grojimas neprasidėjo, rodomas naujausias kadras ≤ T), o
-laikrodis inkaruojamas ties T – todėl garsas ir vaizdas po persukimo vėl pagal tą pačią laiko ašį. Persukus
+kadrai iki tikslo T dekoduojami, bet nerodomi (kol grojimas neprasidėjo, rodomas naujausias kadras ≤ T; grojimas
+pradedamas tik atėjus kadrui po T), o laikrodis inkaruojamas ties T (30 ms atsarga) – todėl garsas ir vaizdas po
+persukimo vėl pagal tą pačią laiko ašį. Kol laikrodis nepasiekė T, rodoma vieta lieka T, todėl keli ← → iš eilės
+sumuojasi nuo tikslo. Persukus
 pauzės metu rodomas tikslo kadras ir lieka pauzė; persukus po pabaigos – grojama. Greiti pakartotiniai persukimai:
 galioja paskutinis.
 - Serverio režime klientas siunčia `{"type":"seek","t","seq"}`; serveris pritraukia T prie 30 fps tinklelio,
@@ -407,8 +409,10 @@ užšaldo laikrodį ir serveris sustabdo srautą; ar tęsiant laikrodis nešoka;
 nelieka sesijos ir ffmpeg. Taip pat: 12 s pauzė, imituotas dekoderio atlaisvinimas
 (`window.__demoTest.simulateReclaim()`) ir 4 s sustabdytas atvaizdavimas (`__demoTest.freezeRender()`,
 imituoja paslėptą kortelę). Valdikliai: visas ekranas (įjungimas mygtuku, išjungimas klavišu F), persukimas į
-40 / 10 / 25,345 / 0 s, paspaudimas juostoje, ← ir →, prie pat pabaigos ir po jos, ar serveryje lieka viena
-sesija su nauju ffmpeg; po kiekvieno persukimo – sinchronizacija pagal turinį (žr. žemiau).
+40 / 10 / 25,345 / 0 s, paspaudimas juostoje, ← ir →, trys → iš eilės (+15 s), persukimas pauzės metu, penki
+persukimai iš eilės (ir ar serveryje po jų lieka lygiai vienas ffmpeg procesas – `/healthz` `ffmpegProcesses`),
+prie pat pabaigos ir po jos; tarpas – lygiai vienas perjungimas, taip pat su fokusuotu mygtuku; po kiekvieno
+persukimo – sinchronizacija pagal turinį (žr. žemiau).
 `VERIFY_TO_END=1` papildomai laukia šaltinio pabaigos. Rezultatai:
 `artifacts/verify-report.json` ir ekrano nuotraukos.
 
@@ -419,11 +423,13 @@ Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai
 
 | Naršyklė | Patikros | Vaizdo nuokrypis nuo garso (vid.) | Išmesta kadrų | Laikrodis | Wake Lock |
 |---|---|---|---|---|---|
-| Google Chrome 158 | 34/34 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
-| Firefox 159 (Playwright build) | 34/34 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
-| WebKit 27.2 (Playwright build, Safari variklis) | 34/34 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
+| Google Chrome 158 | 40/40 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
+| Firefox 159 (Playwright build) | 40/40 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
+| WebKit 27.2 (Playwright build, Safari variklis) | 40/40 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
 
-(34 patikros su valdikliais – 2026-11-30; nuokrypio stulpelis – iš grojimo be persukimo.)
+(40 patikrų su valdikliais – 2026-11-30; nuokrypio stulpelis – iš grojimo be persukimo. Firefox headless per
+visą ekraną keičia lango dydį ir Playwright užstringa spausdamas mygtuką, todėl serverio patikroje visas
+ekranas išjungiamas klavišu F; mygtuku abiem kryptimis – `verify-static.mjs`.)
 
 Neigiamas nuokrypis reiškia, kad nupieštas kadras vidutiniškai ~0,4 kadro (33 ms prie 30 fps) senesnis už tai,
 kas tuo metu girdima. Tai natūralu, nes kadras rodomas, kai jo laikas jau atėjo. Pauzės metu laikrodis
@@ -463,7 +469,10 @@ WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje S
   kol atsiųs (HTTP Range nenaudojamas, visas failas ~4,3 MB).
 - iPhone pseudo-fullscreen nėra tikras visas ekranas: Safari adreso juosta ir „notch“ zonos lieka, vertikaliai
   laikomame telefone vaizdas pasuktas (telefoną reikia pasukti). Android orientacijos užrakinimas – geriausiomis
-  pastangomis (emuliacijoje nepatikrintas).
+  pastangomis (emuliacijoje neįsijungė, tikrame telefone nepatikrinta).
+- Emuliacijoje nepatikrinta: tempimas pirštu iPhone (Playwright WebKit neturi lietimo judesio API – patikrinti
+  tik bakstelėjimai), tikras iOS adreso juostos ir „notch“ elgesys pseudo-fullscreen režime, garsas per
+  garsiakalbius (zondas mato sugeneruotą, ne girdimą garsą).
 - Tiesioginiam URL šaltiniui pauzė sustabdo skaitymą. Ilgai pristabdžius, šaltinio serveris gali nutraukti ryšį.
 - Firefox Android neturi WebCodecs `VideoDecoder` – ten demo nerodys vaizdo (reikėtų JPEG atsarginio kelio,
   žr. tyrimą). Safari/iOS reikia 16.4+.

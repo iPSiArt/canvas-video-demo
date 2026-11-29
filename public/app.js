@@ -21,6 +21,7 @@ const KIND_VIDEO = 2;
 const KIND_AUDIO = 3;
 
 const START_DELAY_S = 0.1;      // kiek po paleidimo prasideda grojimas
+const SEEK_START_DELAY_S = 0.03; // po persukimo – trumpiau, kad laikrodis startuotų beveik ties tikslu
 const PREBUFFER_MS = 300;       // kiek garso sukaupti prieš startą
 const REBUFFER_LOW_S = 0.03;    // garso rezervas, kuriam nukritus – perbuferizavimas
 const REBUFFER_HIGH_S = 0.3;    // rezervas, kurį pasiekus tęsiama
@@ -206,7 +207,14 @@ function positionMs() {
   if (!S) return 0;
   if (S.ended) return S.durationMs ?? stats.clockMs ?? 0;
   if (S.base === null) return S.seekTarget ?? S.lastPosition ?? 0;
-  return Math.max(0, mediaNowMs());
+  const now = Math.max(0, mediaNowMs());
+  // Po persukimo laikrodis startuoja START_DELAY_S prieš tikslą; kol jo nepasiekė, vieta lieka tikslas
+  // (juosta nešoka atgal, o ← → skaičiuojami nuo tikslo).
+  if (S.seekFloor !== null) {
+    if (now < S.seekFloor) return S.seekFloor;
+    S.seekFloor = null;
+  }
+  return now;
 }
 
 function newSession() {
@@ -234,6 +242,7 @@ function newSession() {
     sources: new Set(),
     base: null,
     seekTarget: null,
+    seekFloor: null,
     lastPosition: 0,
     seekReport: null,
     awaitSeq: null, // WebSocket: laukiam serverio patvirtinimo apie persukimą
@@ -583,6 +592,7 @@ function seekTo(targetMs) {
   // Laikrodis: inkaras bus nustatytas ties tikslu, kai susikaups buferis.
   sess.base = null;
   sess.seekTarget = t;
+  sess.seekFloor = null;
   sess.lastPosition = t;
   sess.seekReport = { target: t };
   sess.eos = false;
@@ -619,7 +629,9 @@ function maybeStart() {
   const hasAudio = S.info.hasAudio;
   const hasVideo = S.info.hasVideo;
   const audioMs = S.pendingAudio.reduce((a, p) => a + p.ab.duration * 1000, 0);
-  const videoReady = !hasVideo || S.frames.length > 0;
+  // Po persukimo laukiam kadro po tikslo: tada pirmas eilėje tikrai yra naujausias kadras <= T
+  // (iki starto kadrai <= T vienas kitą pakeičia, vėlesni – prisideda).
+  const videoReady = !hasVideo || (S.seekTarget !== null ? S.frames.length >= 2 || (S.eos && S.frames.length > 0) : S.frames.length > 0);
   const audioReady = !hasAudio || audioMs >= PREBUFFER_MS || S.eos;
   if (!videoReady || !audioReady) return;
 
@@ -630,7 +642,8 @@ function maybeStart() {
     if (S.pendingAudio.length) starts.push(S.pendingAudio[0].pts);
     t0 = starts.length ? Math.min(...starts) : 0;
   }
-  S.base = audioCtx.currentTime + START_DELAY_S - t0 / 1000;
+  S.base = audioCtx.currentTime + (S.seekTarget !== null ? SEEK_START_DELAY_S : START_DELAY_S) - t0 / 1000;
+  S.seekFloor = S.seekTarget;
   S.seekTarget = null;
   for (const p of S.pendingAudio) scheduleAudio(p.pts, p.ab);
   S.pendingAudio = [];
