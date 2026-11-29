@@ -16,7 +16,6 @@ services:
     volumes:
       - './media:/app/media'
     networks: [devstack_proxy]
-    restart: unless-stopped
 
 networks:
   devstack_proxy:
