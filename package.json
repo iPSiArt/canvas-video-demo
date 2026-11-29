@@ -1,0 +1,21 @@
+{
+  "name": "canvas-video-demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Video naršyklėje be <video>: ffmpeg -> WebSocket -> WebCodecs + canvas, garsas per Web Audio",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "make-media": "node -e \"import('./lib/test-media.js').then(m => m.ensureTestMedia('media/test.mp4')).then(made => console.log(made ? 'Sugeneruota media/test.mp4' : 'media/test.mp4 jau yra'))\"",
+    "verify": "node scripts/verify.mjs"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

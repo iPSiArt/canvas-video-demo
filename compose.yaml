@@ -1,0 +1,23 @@
+# Lokali aplinka per ~/Sites/.devstack (nginx-proxy + mkcert): https://canvas-video-demo.test
+# Host portų nepublikuojame – srautas eina per devstack-proxy (jis palaiko ir WebSocket).
+services:
+  app:
+    build: .
+    image: canvas-video-demo:local
+    init: true # PID 1 surenka ffmpeg vaikinius procesus
+    environment:
+      VIRTUAL_HOST: 'canvas-video-demo.test'
+      VIRTUAL_PORT: '8080'
+      PORT: '8080'
+      HOST: '0.0.0.0'
+      # Šaltinis: failas konteineryje (/app/media/...) arba URL. Tuščias = sugeneruotas testinis failas.
+      SRC: '${SRC:-}'
+      LOOP: '${LOOP:-0}'
+    volumes:
+      - './media:/app/media'
+    networks: [devstack_proxy]
+    restart: unless-stopped
+
+networks:
+  devstack_proxy:
+    external: true

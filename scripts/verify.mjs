@@ -1,0 +1,144 @@
+// Galinė patikra naršyklėje per playwright-core.
+// Naudojimas: node scripts/verify.mjs [URL]   (numatytasis https://canvas-video-demo.test/)
+//   BROWSER=chrome  – įdiegta Google Chrome (numatyta, channel: 'chrome')
+//   BROWSER=webkit|firefox – Playwright buildai (įdiegti: npx playwright-core install webkit firefox)
+//   VERIFY_TO_END=1 – papildomai laukti šaltinio pabaigos (tinka trumpam failui).
+//   HEADED=1        – rodyti naršyklės langą.
+//
+// Tikrinama: saugus kontekstas, WebCodecs H.264, kadrai piešiami ir keičiasi, garsas neturi
+// būti tylus, vaizdo nuokrypis nuo garso laikrodžio mažas, pauzė užšaldo laikrodį ir serveris
+// sustabdo srautą, tęsiant laikrodis nešokinėja, puslapyje nesukurtas joks <video>/<audio>,
+// uždarius puslapį serveryje nelieka sesijos (ffmpeg).
+
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import * as pw from 'playwright-core';
+
+const URL_ = process.argv[2] || 'https://canvas-video-demo.test/';
+const BROWSER = process.env.BROWSER || 'chrome';
+const OUT = `artifacts/${BROWSER}`;
+fs.mkdirSync(OUT, { recursive: true });
+
+const results = [];
+const check = (name, ok, detail) => {
+  results.push({ name, ok: !!ok, detail });
+  console.log(`${ok ? 'OK  ' : 'FAIL'} ${name}${detail !== undefined ? ` – ${typeof detail === 'string' ? detail : JSON.stringify(detail)}` : ''}`);
+};
+const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+
+const headless = !process.env.HEADED;
+const browser = BROWSER === 'chrome'
+  ? await pw.chromium.launch({ channel: 'chrome', headless })
+  : await pw[BROWSER].launch({ headless });
+console.log(`Naršyklė: ${BROWSER} ${browser.version()}, URL: ${URL_}`);
+const context = await browser.newContext({ viewport: { width: 1100, height: 1000 } });
+const page = await context.newPage();
+const logs = [];
+page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
+page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}`));
+
+// Skaičiuojam bet kokį bandymą sukurti media elementą.
+await page.addInitScript(() => {
+  window.__mediaElementsCreated = 0;
+  const orig = Document.prototype.createElement;
+  Document.prototype.createElement = function (tag, ...rest) {
+    if (/^(video|audio)$/i.test(String(tag))) window.__mediaElementsCreated++;
+    return orig.call(this, tag, ...rest);
+  };
+  const OrigAudio = window.Audio;
+  window.Audio = function (...a) { window.__mediaElementsCreated++; return new OrigAudio(...a); };
+});
+
+const snap = () => page.evaluate(() => ({ ...window.__demo }));
+const health = () => page.evaluate(async () => (await fetch('/healthz', { cache: 'no-store' })).json());
+
+try {
+  await page.goto(URL_, { waitUntil: 'load' });
+
+  const env = await page.evaluate(async () => ({
+    secure: window.isSecureContext,
+    webcodecs: 'VideoDecoder' in window,
+    h264: 'VideoDecoder' in window ? (await VideoDecoder.isConfigSupported({ codec: 'avc1.42c01f' })).supported : false,
+    ua: navigator.userAgent,
+  }));
+  check('Saugus kontekstas (https arba localhost)', env.secure);
+  check('WebCodecs VideoDecoder yra', env.webcodecs);
+  check('H.264 avc1.42c01f palaikomas', env.h264, env.ua);
+
+  // Groti – tikras paspaudimas, t. y. vartotojo gestas AudioContext paleidimui.
+  await page.click('#play');
+  await page.waitForFunction(() => window.__demo.drawn > 30, null, { timeout: 20000 });
+  const s1 = await snap();
+  const shot1 = await page.locator('#screen').screenshot({ path: `${OUT}/frame-1.png` });
+  await page.waitForTimeout(1500);
+  const s2 = await snap();
+  const shot2 = await page.locator('#screen').screenshot({ path: `${OUT}/frame-2.png` });
+  await page.screenshot({ path: `${OUT}/page.png`, fullPage: true });
+
+  check('Kodekas ir raiška', s2.codec && s2.resolution, `${s2.codec} ${s2.resolution}`);
+  check('Laikrodis eina (~1,5 s per 1,5 s)', Math.abs(s2.clockMs - s1.clockMs - 1500) < 300, `${(s2.clockMs - s1.clockMs).toFixed(0)} ms`);
+  check('Kadrai piešiami (~45 per 1,5 s)', s2.drawn - s1.drawn >= 35, `${s2.drawn - s1.drawn} kadrų, iš viso dekoduota ${s2.decoded}, išmesta ${s2.dropped}`);
+  check('Kadrai skiriasi (canvas keičiasi)', sha(shot1) !== sha(shot2), `${sha(shot1)} vs ${sha(shot2)}`);
+  check('Garsas ne tylus (AnalyserNode RMS)', s2.audioRms > 0.01, s2.audioRms.toFixed(3));
+  check('Vaizdo nuokrypis nuo garso laikrodžio < 40 ms', Math.abs(s2.avDriftAvgMs) < 40, `vid. ${s2.avDriftAvgMs.toFixed(1)} ms, laikrodis: ${s2.clockSource}`);
+  check('Garso paketai be išmetimų', s2.audioDropped === 0, `${s2.audioPackets} paketų, išmesta ${s2.audioDropped}, persiderinta ${s2.audioResyncs}`);
+
+  // Pauzė.
+  await page.click('#play');
+  await page.waitForTimeout(400);
+  const p1 = await snap();
+  await page.waitForTimeout(2000);
+  const p2 = await snap();
+  const hp = await health();
+  check('Pauzė: laikrodis stovi', Math.abs(p2.clockMs - p1.clockMs) < 20, `${(p2.clockMs - p1.clockMs).toFixed(1)} ms per 2 s`);
+  check('Pauzė: nauji kadrai nepiešiami', p2.drawn === p1.drawn, `${p1.drawn} -> ${p2.drawn}`);
+  check('Pauzė: serveris stabdo srautą (throttled)', hp.sessions.length === 1 && hp.sessions[0].throttled, hp.sessions);
+  check('Pauzė: per 2 s gauta < 200 KB', p2.bytes - p1.bytes < 200_000, `${((p2.bytes - p1.bytes) / 1000).toFixed(0)} KB`);
+
+  // Tęsti.
+  await page.click('#play');
+  await page.waitForTimeout(1500);
+  const r1 = await snap();
+  const advanced = r1.clockMs - p2.clockMs;
+  check('Tęsiant laikrodis nešoka (~1,5 s)', advanced > 1100 && advanced < 1800, `${advanced.toFixed(0)} ms`);
+  check('Tęsiant kadrai vėl piešiami', r1.drawn - p2.drawn >= 30, `${r1.drawn - p2.drawn} kadrų`);
+  await page.locator('#screen').screenshot({ path: `${OUT}/frame-3.png` });
+
+  if (process.env.VERIFY_TO_END) {
+    await page.waitForFunction(() => window.__demo.state === 'baigta', null, { timeout: 120000 });
+    const e = await snap();
+    check('Šaltinio pabaiga (EOS) apdorota', e.state === 'baigta', `laikrodis ${(e.clockMs / 1000).toFixed(2)} s, nupiešta ${e.drawn}`);
+  }
+
+  const media = await page.evaluate(() => ({
+    inDom: document.querySelectorAll('video, audio').length,
+    created: window.__mediaElementsCreated,
+  }));
+  check('Nėra <video>/<audio> elementų (DOM ir createElement/new Audio)', media.inDom === 0 && media.created === 0, media);
+
+  const final = await snap();
+  fs.writeFileSync(`${OUT}/verify-report.json`, JSON.stringify({ browser: BROWSER, version: browser.version(), url: URL_, env, s1, s2, p1, p2, r1, final, results, logs }, null, 2));
+
+  // Uždarius puslapį serveris turi uždaryti sesiją ir ffmpeg.
+  await page.close();
+  const probe = await context.newPage();
+  await probe.goto(new URL('/healthz', URL_).href);
+  let sessions = null;
+  for (let i = 0; i < 20; i++) {
+    sessions = JSON.parse(await probe.evaluate(() => document.body.innerText)).sessions;
+    if (sessions.length === 0) break;
+    await probe.waitForTimeout(250);
+    await probe.reload();
+  }
+  check('Uždarius puslapį sesija ir ffmpeg baigti', sessions.length === 0, sessions);
+} catch (err) {
+  check('Patikra be išimčių', false, err.message);
+  fs.writeFileSync(`${OUT}/verify-logs.txt`, logs.join('\n'));
+} finally {
+  await browser.close();
+}
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} patikrų praėjo. Ekrano nuotraukos ir ataskaita: ${OUT}/`);
+if (logs.length) console.log('Naršyklės konsolė:\n' + logs.slice(-15).join('\n'));
+process.exit(failed.length ? 1 : 0);

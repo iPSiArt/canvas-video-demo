@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="lt">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Canvas video demo – WebCodecs + Web Audio</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Canvas video demo</h1>
+      <p class="lead">Vaizdas – <code>&lt;canvas&gt;</code> per WebCodecs <code>VideoDecoder</code>, garsas – Web Audio.
+        Srautas ateina per WebSocket iš ffmpeg. Puslapyje nėra jokio media elemento.</p>
+    </header>
+
+    <section class="stage">
+      <canvas id="screen" width="1280" height="720" aria-label="Vaizdo kadrai"></canvas>
+      <div id="overlay" class="overlay">Spauskite „Groti“</div>
+    </section>
+
+    <section class="controls">
+      <button id="play" type="button">▶ Groti</button>
+      <button id="restart" type="button" disabled>↺ Iš naujo</button>
+      <label class="volume">Garsumas
+        <input id="volume" type="range" min="0" max="1" step="0.01" value="0.6">
+      </label>
+      <div class="meter" title="Garso lygis (AnalyserNode)"><div id="meter-bar"></div></div>
+    </section>
+
+    <section>
+      <dl id="stats" class="stats"></dl>
+      <p id="error" class="error" hidden></p>
+    </section>
+
+    <footer>
+      <p>Testiniame faile balta juosta viršuje ir aukštas pyptelėjimas turi sutapti kiekvienos sekundės pradžioje.
+        Skaičius kadre – laikas šimtosiomis sekundės dalimis.</p>
+    </footer>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
