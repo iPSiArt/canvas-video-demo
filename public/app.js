@@ -8,8 +8,12 @@
 // Pagrindinis laikrodis – AudioContext. Medijos laikas T groja konteksto laiku `base + T`.
 // Garso paketai planuojami į tą ašį, o vaizdo kadras piešiamas, kai jo PTS <= girdimas laikas.
 // Pauzė = audioCtx.suspend(): sustoja ir garsas, ir laikrodis, todėl sustoja ir vaizdas.
+// Persukimas: išmetami kadrai, garso šaltiniai ir dekoderis, šaltinis pradeda nuo artimiausio ankstesnio
+// raktinio kadro, o laikrodis inkaruojamas ties tikslu T (kadrai iki T dekoduojami, bet nerodomi).
 
 import { StaticSource } from './static-source.js';
+import { createSeekBar, fmtTime } from './seekbar.js';
+import { createFullscreen } from './fullscreen.js';
 
 const SOURCE = document.body.dataset.source === 'static' ? 'static' : 'ws';
 const KIND_VIDEO_CONFIG = 1;
@@ -23,24 +27,31 @@ const REBUFFER_HIGH_S = 0.3;    // rezervas, kurį pasiekus tęsiama
 const AUDIO_RESYNC_S = 0.04;    // laiko žymės ir nuoseklaus planavimo neatitikimas, nuo kurio persiderinama
 const MAX_DECODE_QUEUE = 3;     // kiek paketų laikyti dekoderio eilėje
 const MAX_FRAME_QUEUE = 8;      // kiek dekoduotų VideoFrame laikyti (aparatinis dekoderis turi ribotą kadrų fondą)
+const PREROLL_TOLERANCE_MS = 40; // persukus kadrai, ankstesni už T daugiau nei tiek, nerodomi
+const SEEK_STEP_MS = 5000;      // rodyklės ← →
 
 const $ = (id) => document.getElementById(id);
+const stage = $('stage');
 const canvas = $('screen');
-const g2d = canvas.getContext('2d', { alpha: false });
+const g2d = canvas.getContext('2d', { alpha: false, willReadFrequently: false });
 const btnPlay = $('play');
 const btnRestart = $('restart');
+const btnFullscreen = $('fullscreen');
+const timeLabel = $('time');
 const overlay = $('overlay');
 const errorBox = $('error');
 const meterBar = $('meter-bar');
 const volume = $('volume');
 
-// Viešai matomi skaitikliai – juos skaito ir scripts/verify.mjs.
+// Viešai matomi skaitikliai – juos skaito ir scripts/verify*.mjs.
 const stats = (window.__demo = {
   state: 'idle',
   src: '',
   codec: '',
   resolution: '',
   clockMs: null,
+  positionMs: 0,
+  durationMs: null,
   clockSource: '',
   audioAheadMs: 0,
   decoded: 0,
@@ -50,6 +61,10 @@ const stats = (window.__demo = {
   skippedBeforeKey: 0,
   skippedCatchUp: 0,
   decoderResets: 0,
+  seeks: 0,
+  toggles: 0,
+  prerollDropped: 0,
+  fullscreen: null,
   wakeLock: false,
   decodeQueue: 0,
   frameQueue: 0,
@@ -91,6 +106,7 @@ function showUnsupported(reason) {
   stats.error = reason;
   btnPlay.disabled = true;
   btnRestart.disabled = true;
+  btnFullscreen.disabled = true;
   overlay.textContent = 'Ši naršyklė negali rodyti šio demo';
   overlay.hidden = false;
   const box = $('unsupported');
@@ -185,15 +201,24 @@ function mediaNowMs() {
   return (audibleCtxTime() - S.base) * 1000;
 }
 
+// Vieta progreso juostai: laukiant persukimo – tikslas, pabaigoje – trukmė.
+function positionMs() {
+  if (!S) return 0;
+  if (S.ended) return S.durationMs ?? stats.clockMs ?? 0;
+  if (S.base === null) return S.seekTarget ?? S.lastPosition ?? 0;
+  return Math.max(0, mediaNowMs());
+}
+
 function newSession() {
   return {
     transport: null,
     info: null,
     audioCfg: null,
+    durationMs: null,
+    seekable: false,
     eos: false,
     ended: false,
     decoder: null,
-    configuring: false,
     flushed: false,
     gotKey: false,
     decoderConfig: null,
@@ -204,12 +229,19 @@ function newSession() {
     encoded: [],
     frames: [],
     current: null,
+    poster: false,
     pendingAudio: [],
     sources: new Set(),
     base: null,
+    seekTarget: null,
+    lastPosition: 0,
+    seekReport: null,
+    awaitSeq: null, // WebSocket: laukiam serverio patvirtinimo apie persukimą
+    seekSeq: 0,
     audioNextTime: null,
     lastVideoTs: null,
     userPaused: false,
+    systemPaused: false,
     buffering: false,
     driftSamples: [],
     clockTimer: null,
@@ -226,7 +258,8 @@ function start() {
   Object.assign(stats, {
     state: 'jungiamasi', decoded: 0, drawn: 0, dropped: 0, dropLog: [], skippedBeforeKey: 0, audioPackets: 0,
     audioDropped: 0, audioResyncs: 0, rebuffers: 0, bytes: 0, kbps: 0, avDriftMs: null, avDriftAvgMs: null,
-    clockMs: null, lastPts: null, error: '', skippedCatchUp: 0, decoderResets: 0,
+    clockMs: null, lastPts: null, error: '', skippedCatchUp: 0, decoderResets: 0, seeks: 0, prerollDropped: 0,
+    positionMs: 0,
   });
   errorBox.hidden = true;
   overlay.textContent = 'Jungiamasi…';
@@ -247,14 +280,21 @@ function openWebSocket(sess) {
   ws.onmessage = (ev) => {
     if (sess !== S) return;
     if (typeof ev.data === 'string') onControl(JSON.parse(ev.data));
-    else onPacket(ev.data);
+    else if (sess.awaitSeq === null) onPacket(ev.data); // seno srauto paketai iki „seeked“ išmetami
   };
   ws.onclose = () => {
     if (sess === S && !sess.eos && stats.state !== 'klaida') showError('WebSocket ryšys nutrūko.');
   };
+  const send = (msg) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
   return {
-    send: (msg) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg)),
+    send,
     close: () => ws.close(),
+    seek: (t) => {
+      sess.seekSeq++;
+      sess.awaitSeq = sess.seekSeq;
+      send({ type: 'seek', t, seq: sess.seekSeq });
+    },
+    bufferedMs: () => sess.lastVideoTs,
   };
 }
 
@@ -278,12 +318,18 @@ function stopSession() {
   sess.frames.forEach((f) => f.close());
   sess.current?.close();
   if (sess.decoder && sess.decoder.state !== 'closed') sess.decoder.close();
+  seekBar.setEnabled(false);
 }
 
 function onControl(msg) {
   switch (msg.type) {
     case 'hello':
       stats.src = msg.src;
+      S.durationMs = Number.isFinite(msg.durationMs) && msg.durationMs > 0 ? msg.durationMs : null;
+      S.seekable = !!msg.seekable && S.durationMs !== null;
+      stats.durationMs = S.durationMs;
+      seekBar.setDuration(S.durationMs ?? 0);
+      seekBar.setEnabled(S.seekable);
       break;
     case 'info':
       S.info = msg;
@@ -292,7 +338,18 @@ function onControl(msg) {
     case 'audio-config':
       S.audioCfg = msg;
       break;
+    case 'seeked':
+      if (msg.seq !== S.awaitSeq) break;
+      S.awaitSeq = null;
+      // Serveris tikslą pritraukia prie kadrų tinklelio – grojimą inkaruojam ties faktiniu tikslu.
+      if (Number.isFinite(msg.t) && S.base === null && S.seekTarget !== null) {
+        S.seekTarget = msg.t;
+        S.lastPosition = msg.t;
+        if (S.seekReport) S.seekReport.target = msg.t;
+      }
+      break;
     case 'eos':
+      if (S.awaitSeq !== null) break; // seno srauto pabaiga
       S.eos = true;
       pump();
       break;
@@ -324,40 +381,43 @@ function onPacket(buf) {
 
 // --- Vaizdas ---------------------------------------------------------------
 
+const sameBytes = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+
 async function configureVideo(avcC) {
   const sess = S;
   // avc1.PPCCLL iš AVCDecoderConfigurationRecord: profile, compatibility, level.
   const codec = 'avc1.' + [1, 2, 3].map((i) => avcC[i].toString(16).padStart(2, '0')).join('');
   const config = { codec, description: avcC, optimizeForLatency: true };
   stats.codec = codec;
-  sess.configuring = true;
+  // Ta pati konfigūracija (pvz. serveris po persukimo paleido naują ffmpeg) – dekoderio neperkonfigūruojam,
+  // nes configure() vėl pareikalautų raktinio kadro jau pradėto GOP viduryje.
+  if (sess.decoderConfig && sess.decoderConfig.codec === codec && sameBytes(sess.decoderConfig.description, avcC)) return;
   try {
     const support = await VideoDecoder.isConfigSupported(config);
     if (!support.supported) throw new Error(`Naršyklė nepalaiko ${codec} dekodavimo per WebCodecs`);
     if (sess !== S) return;
     sess.decoderConfig = config;
-    if (!sess.decoder || sess.decoder.state === 'closed') createDecoder(sess);
-    else sess.decoder.configure(config);
+    createDecoder(sess);
   } catch (e) {
     showError(e.message);
-  } finally {
-    sess.configuring = false;
   }
   pump();
 }
 
 function createDecoder(sess) {
+  if (sess.decoder && sess.decoder.state !== 'closed') sess.decoder.close();
   const dec = new VideoDecoder({
-    output: (frame) => onFrame(sess, frame),
+    // Kadrai iš ankstesnio (uždaryto) dekoderio – pvz. prieš persukimą – išmetami.
+    output: (frame) => (sess === S && dec === sess.decoder ? onFrame(sess, frame) : frame.close()),
     error: (e) => {
-      if (sess !== S) return;
+      if (sess !== S || dec !== sess.decoder) return;
       // Naršyklė gali atlaisvinti neaktyvų ar paslėptos kortelės dekoderį (WebCodecs „codec reclamation“,
       // QuotaExceededError). Tada sukuriam naują ir paduodam GOP nuo paskutinio raktinio kadro.
       if (sess.recoveries < 5) recoverDecoder(sess, e);
       else showError(`VideoDecoder: ${e.message}`);
     },
   });
-  dec.addEventListener('dequeue', () => sess === S && pump());
+  dec.addEventListener('dequeue', () => sess === S && dec === sess.decoder && pump());
   dec.configure(sess.decoderConfig);
   sess.decoder = dec;
   sess.inflight = 0;
@@ -371,6 +431,7 @@ function recoverDecoder(sess, e) {
   sess.gop = [];
   sess.gotKey = false;
   sess.flushed = false;
+  sess.decoder = null;
   createDecoder(sess);
   pump();
 }
@@ -407,16 +468,29 @@ function pump() {
   }
   if (sess.eos && !sess.encoded.length && !sess.flushed) {
     sess.flushed = true;
-    dec.flush().then(() => { sess.inflight = 0; }, () => {});
+    dec.flush().then(() => { if (dec === sess.decoder) sess.inflight = 0; }, () => {});
   }
 }
 
 function onFrame(sess, frame) {
-  if (sess !== S) { frame.close(); return; }
   sess.inflight = Math.max(0, sess.inflight - 1);
   // Po dekoderio atkūrimo GOP perdekoduojamas – jau turėtus kadrus išmetam.
   if (frame.timestamp <= sess.lastOutTs) { frame.close(); return; }
   sess.lastOutTs = frame.timestamp;
+  // Persukus: kadrai nuo raktinio kadro iki tikslo dekoduojami, bet nerodomi. Kol grojimas neprasidėjo,
+  // kiekvienas kadras <= T pakeičia ankstesnius – rodomas naujausias kadras ne vėlesnis už tikslą.
+  if (sess.seekTarget !== null) {
+    const ts = frame.timestamp / 1000;
+    if (ts < sess.seekTarget - PREROLL_TOLERANCE_MS) {
+      stats.prerollDropped++;
+      frame.close();
+      return;
+    }
+    if (sess.base === null && ts <= sess.seekTarget) {
+      while (sess.frames.length) { sess.frames.shift().close(); stats.prerollDropped++; }
+      sess.poster = false;
+    }
+  }
   stats.decoded++;
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
@@ -425,8 +499,10 @@ function onFrame(sess, frame) {
   stats.resolution = `${frame.displayWidth}×${frame.displayHeight}`;
   sess.frames.push(frame);
   if (!sess.poster && sess.base === null) {
-    sess.poster = true; // pirmas kadras kaip viršelis, kol kaupiamas buferis
+    sess.poster = true; // pirmas kadras kaip viršelis, kol kaupiamas buferis (ir persukus pauzės metu)
     g2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    noteSeekFrame(sess, frame.timestamp / 1000, false);
+    probeFlash(frame.timestamp / 1000);
   }
 }
 
@@ -438,6 +514,8 @@ function onAudio(pts, payload) {
   const pcm = new Int16Array(payload.buffer, payload.byteOffset, payload.byteLength >> 1);
   const frames = Math.floor(pcm.length / cfg.channels);
   if (!frames) return;
+  // Persukus: garsas, pasibaigiantis prieš grojimo pradžią, nereikalingas.
+  if (S.seekTarget !== null && pts + (frames / cfg.sampleRate) * 1000 < S.seekTarget - START_DELAY_S * 1000) return;
   const ab = audioCtx.createBuffer(cfg.channels, frames, cfg.sampleRate);
   for (let ch = 0; ch < cfg.channels; ch++) {
     const out = ab.getChannelData(ch);
@@ -473,6 +551,67 @@ function scheduleAudio(pts, ab) {
   src.onended = () => sess.sources.delete(src);
 }
 
+// --- Persukimas ------------------------------------------------------------
+
+function seekTo(targetMs) {
+  const sess = S;
+  if (!sess || !sess.seekable || stats.state === 'klaida') return false;
+  const t = Math.round(Math.max(0, Math.min(targetMs, sess.durationMs - 250)));
+  stats.seeks++;
+
+  // Garsas: suplanuoti šaltiniai sustabdomi, laukiantys paketai išmetami.
+  for (const src of sess.sources) {
+    src.onended = null;
+    try { src.stop(); } catch {}
+  }
+  sess.sources.clear();
+  sess.pendingAudio = [];
+  sess.audioNextTime = null;
+
+  // Vaizdas: eilės ir dekoderis iš naujo (paskutinis nupieštas kadras lieka ekrane iki naujo).
+  sess.encoded = [];
+  sess.frames.forEach((f) => f.close());
+  sess.frames = [];
+  sess.gop = [];
+  sess.gotKey = false;
+  sess.flushed = false;
+  sess.lastOutTs = -Infinity;
+  sess.lastVideoTs = null;
+  sess.poster = false;
+  if (sess.decoderConfig) createDecoder(sess);
+
+  // Laikrodis: inkaras bus nustatytas ties tikslu, kai susikaups buferis.
+  sess.base = null;
+  sess.seekTarget = t;
+  sess.lastPosition = t;
+  sess.seekReport = { target: t };
+  sess.eos = false;
+  sess.driftSamples = [];
+  stats.avDriftMs = null;
+  stats.avDriftAvgMs = null;
+  if (sess.ended) {
+    sess.ended = false;
+    sess.userPaused = false; // persukus po pabaigos – grojama
+    overlay.hidden = true;
+  }
+  sess.buffering = false;
+  if (sess.userPaused) {
+    stats.state = 'pauzė';
+  } else {
+    stats.state = 'persukama';
+    audioCtx.resume();
+  }
+  sess.transport.seek(t);
+  updatePlayButton();
+  return true;
+}
+
+// Santykinis persukimas (rodyklės): kol persukimas dar vyksta, skaičiuojama nuo jo tikslo.
+function seekBy(deltaMs) {
+  if (!S) return;
+  seekTo(positionMs() + deltaMs);
+}
+
 // --- Grojimo ciklas --------------------------------------------------------
 
 function maybeStart() {
@@ -484,11 +623,15 @@ function maybeStart() {
   const audioReady = !hasAudio || audioMs >= PREBUFFER_MS || S.eos;
   if (!videoReady || !audioReady) return;
 
-  const starts = [];
-  if (S.frames.length) starts.push(S.frames[0].timestamp / 1000);
-  if (S.pendingAudio.length) starts.push(S.pendingAudio[0].pts);
-  const t0 = starts.length ? Math.min(...starts) : 0;
+  let t0 = S.seekTarget;
+  if (t0 === null) {
+    const starts = [];
+    if (S.frames.length) starts.push(S.frames[0].timestamp / 1000);
+    if (S.pendingAudio.length) starts.push(S.pendingAudio[0].pts);
+    t0 = starts.length ? Math.min(...starts) : 0;
+  }
   S.base = audioCtx.currentTime + START_DELAY_S - t0 / 1000;
+  S.seekTarget = null;
   for (const p of S.pendingAudio) scheduleAudio(p.pts, p.ab);
   S.pendingAudio = [];
   stats.state = 'groja';
@@ -550,6 +693,8 @@ function render(nowMs) {
   S.current?.close();
   S.current = next;
   stats.drawn++;
+  noteSeekFrame(S, next.timestamp / 1000, true);
+  probeFlash(next.timestamp / 1000);
   // Kiek nupieštas kadras atsilieka nuo girdimo garso laiko (normaliai 0..-1 kadras).
   const drift = next.timestamp / 1000 - nowMs;
   stats.avDriftMs = drift;
@@ -558,8 +703,58 @@ function render(nowMs) {
   stats.avDriftAvgMs = S.driftSamples.reduce((a, b) => a + b, 0) / S.driftSamples.length;
 }
 
+// --- Sinchronizacijos zondas (tik testams, __demoTest.probe) ---------------
+// Tikrina turinį, ne tik laiko žymes: (1) balta juosta kadre yra tada ir tik tada, kai kadro PTS mod 1000 < 100;
+// (2) 1760 Hz pyptelėjimas prasideda ties sveika sekunde pagal garso laikrodį (AnalyserNode mato
+// sugeneruotą, ne girdimą garsą, todėl matuojama pagal currentTime).
+const probe = { on: false, flashChecks: 0, flashMismatch: [], beeps: [], seekFirstFrames: [], beepOn: false };
+const freqBuf = new Float32Array(512);
+
+// Pirmas po persukimo parodytas kadras: viršelis (gali būti pakeistas vėlesniu <= T, kol grojimas
+// neprasidėjo) arba pirmas grojimo metu nupieštas kadras.
+function noteSeekFrame(sess, ptsMs, fromRender) {
+  const rep = sess.seekReport;
+  if (!rep) return;
+  if (!rep.entry) {
+    rep.entry = { target: rep.target, pts: ptsMs };
+    probe.seekFirstFrames.push(rep.entry);
+  } else if (!fromRender) {
+    rep.entry.pts = ptsMs;
+  }
+  if (fromRender) sess.seekReport = null;
+}
+
+function probeFlash(ptsMs) {
+  if (!probe.on) return;
+  const px = g2d.getImageData(Math.floor(canvas.width * 0.55), 10, 1, 1).data;
+  const white = px[0] > 200 && px[1] > 200 && px[2] > 200;
+  let phase = ((ptsMs % 1000) + 1000) % 1000;
+  if (phase > 995) phase -= 1000; // laiko žymių apvalinimas iki ms (pvz. 36999,667 = 37 s kadras)
+  // Kadras ties lygiai x,100 s neapibrėžtas: testsrc drawbox enable='lt(mod(t,1),0.1)' dėl slankiojo
+  // kablelio kai kuriose sekundėse jį dar nuspalvina (mod(5.1,1) = 0.0999…).
+  if (phase > 90 && phase < 110) return;
+  const expected = phase < 100;
+  probe.flashChecks++;
+  if (white !== expected && probe.flashMismatch.length < 20) probe.flashMismatch.push({ pts: ptsMs, white });
+}
+
+function probeBeep() {
+  if (!probe.on || !analyser || !S || S.base === null) return;
+  analyser.getFloatFrequencyData(freqBuf);
+  const bin = Math.round((1760 * analyser.fftSize) / audioCtx.sampleRate);
+  const db = Math.max(freqBuf[bin - 1], freqBuf[bin], freqBuf[bin + 1]);
+  if (!probe.beepOn && db > -55) {
+    probe.beepOn = true;
+    probe.beeps.push(Math.round((audioCtx.currentTime - S.base) * 1000));
+    if (probe.beeps.length > 200) probe.beeps.shift();
+  } else if (probe.beepOn && db < -70) {
+    probe.beepOn = false;
+  }
+}
+
 const rmsBuf = new Float32Array(1024);
 let renderFrozenUntil = 0; // tik testams: imituoja paslėptą kortelę, kur rAF nekviečiamas
+let lastUi = 0;
 function tick() {
   requestAnimationFrame(tick);
   if (performance.now() < renderFrozenUntil) return;
@@ -573,10 +768,20 @@ function tick() {
       checkBuffering(nowMs);
       checkEnded();
       stats.audioAheadMs = S.audioNextTime !== null ? (S.audioNextTime - audioCtx.currentTime) * 1000 : 0;
+      probeBeep();
     }
     stats.decodeQueue = S.decoder?.decodeQueueSize ?? 0;
     stats.frameQueue = S.frames.length;
     stats.encodedQueue = S.encoded.length;
+    const pos = positionMs();
+    S.lastPosition = pos;
+    stats.positionMs = pos;
+    seekBar.setPosition(pos);
+    if (performance.now() - lastUi > 200) {
+      lastUi = performance.now();
+      seekBar.setBuffered(S.transport?.bufferedMs?.() ?? null);
+      if (!seekBar.dragging) timeLabel.textContent = `${fmtTime(pos)} / ${fmtTime(S.durationMs)}`;
+    }
   }
   if (analyser) {
     analyser.getFloatTimeDomainData(rmsBuf);
@@ -586,16 +791,35 @@ function tick() {
     meterBar.style.width = `${Math.min(100, stats.audioRms * 250)}%`;
   }
 }
-requestAnimationFrame(tick);
 
 // --- UI --------------------------------------------------------------------
+
+const fullscreen = createFullscreen(stage, {
+  forcePseudo: new URLSearchParams(location.search).has('pseudofs'),
+  onChange: (mode) => {
+    stats.fullscreen = mode;
+    btnFullscreen.textContent = mode ? '✕' : '⛶';
+    btnFullscreen.setAttribute('aria-label', mode ? 'Išeiti iš viso ekrano' : 'Visas ekranas');
+    btnFullscreen.title = mode ? 'Išeiti iš viso ekrano (F / Esc)' : 'Visas ekranas (F)';
+  },
+});
+
+const seekBar = createSeekBar($('seek'), {
+  onSeek: (ms) => seekTo(ms),
+  onPreview: (ms) => { if (ms !== null) timeLabel.textContent = `${fmtTime(ms)} / ${fmtTime(S?.durationMs)}`; },
+  isRotated: () => fullscreen.isRotated(),
+});
+seekBar.setEnabled(false);
+requestAnimationFrame(tick);
 
 function updatePlayButton() {
   if (!S || S.ended) btnPlay.textContent = '▶ Groti';
   else btnPlay.textContent = S.userPaused ? '▶ Tęsti' : '❚❚ Pauzė';
 }
 
-btnPlay.addEventListener('click', () => {
+function togglePlay() {
+  if (btnPlay.disabled) return;
+  stats.toggles++;
   if (!S || S.ended || stats.state === 'klaida') {
     stopSession();
     start();
@@ -612,11 +836,40 @@ btnPlay.addEventListener('click', () => {
     stats.state = S.base === null ? 'buferizuojama' : 'groja';
   }
   updatePlayButton();
-});
+}
 
+btnPlay.addEventListener('click', togglePlay);
 btnRestart.addEventListener('click', () => {
   stopSession();
   start();
+});
+btnFullscreen.addEventListener('click', () => fullscreen.toggle());
+// Po pelės / lietimo paspaudimo mygtukas nelaiko fokuso, kad tarpas valdytų grotuvą, o ne mygtuką.
+for (const b of [btnPlay, btnRestart, btnFullscreen]) b.addEventListener('pointerup', () => setTimeout(() => b.blur(), 0));
+
+// Klaviatūra: tarpas – pauzė, ← → – 5 s, F – visas ekranas, Esc – išeiti iš pseudo režimo.
+document.addEventListener('keydown', (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return; // pvz. garsumo slankiklis
+  if (e.code === 'Space' || e.key === ' ') {
+    e.preventDefault();
+    if (!e.repeat) togglePlay();
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    seekBy(SEEK_STEP_MS);
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    seekBy(-SEEK_STEP_MS);
+  } else if (e.key === 'f' || e.key === 'F') {
+    if (!btnFullscreen.disabled) fullscreen.toggle();
+  } else if (e.key === 'Escape' && fullscreen.mode === 'pseudo') {
+    fullscreen.exit();
+  }
+});
+// Fokusuotas mygtukas tarpo atleidimą paverstų antru paspaudimu – jį sustabdome.
+document.addEventListener('keyup', (e) => {
+  if ((e.code === 'Space' || e.key === ' ') && e.target?.tagName === 'BUTTON') e.preventDefault();
 });
 
 volume.addEventListener('input', () => {
@@ -669,8 +922,9 @@ setInterval(() => {
     ['Srautas', `${fmt(stats.kbps)} kbit/s`],
     ['Laikrodžio šaltinis', stats.clockSource || '–'],
     ['Perbuferizavimai', String(stats.rebuffers)],
+    ['Persukimai / praleista kadrų iki tikslo', `${stats.seeks} / ${stats.prerollDropped}`],
     ['Pasivijimas: praleista paketų / dekoderio atkūrimai', `${stats.skippedCatchUp} / ${stats.decoderResets}`],
-    ['Ekrano budrumas (Wake Lock)', stats.wakeLock ? 'taip' : 'ne'],
+    ['Visas ekranas / Wake Lock', `${stats.fullscreen ?? 'ne'} / ${stats.wakeLock ? 'taip' : 'ne'}`],
   ];
   $('stats').replaceChildren(...rows.map(([k, v]) => {
     const div = document.createElement('div');
@@ -683,7 +937,7 @@ setInterval(() => {
   }));
 }, 250);
 
-// Testų kabliukas (scripts/verify.mjs): imituoja naršyklės atlaisvintą dekoderį.
+// Testų kabliukai (scripts/verify*.mjs).
 window.__demoTest = {
   simulateReclaim() {
     if (!S?.decoder) return false;
@@ -698,6 +952,18 @@ window.__demoTest = {
   systemSuspend: () => audioCtx?.suspend(),
   systemResume: () => audioCtx?.resume(),
   playLabel: () => btnPlay.textContent,
+  seek: (ms) => seekTo(ms),
+  // Sinchronizacijos zondas: įjungus AnalyserNode be glotninimo, pikselių tikrinimas po kiekvieno kadro.
+  probe(on = true) {
+    probe.on = on;
+    if (analyser) analyser.smoothingTimeConstant = on ? 0 : 0.8;
+  },
+  probeReset() {
+    Object.assign(probe, { flashChecks: 0, flashMismatch: [], beeps: [], seekFirstFrames: [], beepOn: false });
+  },
+  probeData: () => JSON.parse(JSON.stringify({ ...probe, on: undefined })),
+  fullscreenMode: () => fullscreen.mode,
+  rotated: () => fullscreen.isRotated(),
 };
 
 checkCodec();

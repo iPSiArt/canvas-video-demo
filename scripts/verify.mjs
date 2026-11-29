@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import * as pw from 'playwright-core';
+import { seekAndCheck, seekPoint } from './lib-verify.mjs';
 
 const URL_ = process.argv[2] || 'https://canvas-video-demo.test/';
 const BROWSER = process.env.BROWSER || 'chrome';
@@ -134,6 +135,53 @@ try {
     `garso paketų +${h2.audioPackets - h1.audioPackets}, kadrų +${h2.drawn - h1.drawn}`);
   check('Atnaujinus atvaizdavimą vaizdas pasiveja garsą per raktinį kadrą', back.skippedCatchUp > 0 && back.drawn - h2.drawn >= 30 && Math.abs(back.avDriftMs) < 40 && !back.error,
     `praleista paketų ${back.skippedCatchUp}, kadrų +${back.drawn - h2.drawn}, nuokrypis ${back.avDriftMs.toFixed(1)} ms`);
+
+  // Visas ekranas (Fullscreen API konteineriui) – įjungimas ir išjungimas.
+  await page.click('#fullscreen');
+  await page.waitForFunction(() => window.__demoTest.fullscreenMode() !== null, null, { timeout: 5000 }).catch(() => {});
+  await page.waitForTimeout(300);
+  const fsOn = await page.evaluate(() => {
+    const r = document.getElementById('stage').getBoundingClientRect();
+    return { mode: window.__demoTest.fullscreenMode(), native: (document.fullscreenElement || document.webkitFullscreenElement)?.id ?? null,
+      w: Math.round(r.width), h: Math.round(r.height), vw: innerWidth, vh: innerHeight };
+  });
+  await page.screenshot({ path: `${OUT}/fullscreen.png` });
+  // Išjungiama klavišu F (Firefox headless per visą ekraną keičia lango dydį ir Playwright užstringa
+  // slinkdamas prie mygtuko; mygtuko kelias patikrintas verify-static.mjs).
+  await page.keyboard.press('f');
+  await page.waitForFunction(() => window.__demoTest.fullscreenMode() === null, null, { timeout: 5000 }).catch(() => {});
+  const fsOff = await page.evaluate(() => ({ mode: window.__demoTest.fullscreenMode(), native: !!(document.fullscreenElement || document.webkitFullscreenElement) }));
+  check('Visas ekranas: įjungiamas mygtuku per visą langą, išjungiamas klavišu F', fsOn.mode !== null && Math.abs(fsOn.w - fsOn.vw) <= 2 && Math.abs(fsOn.h - fsOn.vh) <= 2 && fsOff.mode === null && !fsOff.native,
+    { režimas: fsOn.mode, elementas: fsOn.native, dydis: `${fsOn.w}×${fsOn.h}`, langas: `${fsOn.vw}×${fsOn.vh}` });
+
+  // Persukimas (serveris paleidžia naują ffmpeg nuo tikslo) ir A/V sinchronizacija pagal turinį.
+  await page.evaluate(() => window.__demoTest.probe(true));
+  const dur = await page.evaluate(() => window.__demo.durationMs);
+  const pid0 = (await health()).sessions[0]?.ffmpegPid;
+  for (const t of [40000, 10000, 25345, 0]) {
+    // Serveris tikslą pritraukia prie 30 fps tinklelio – faktinis tikslas iki pusės kadro nuo numatyto.
+    await seekAndCheck(page, check, 'Persukimas', async () => { await page.evaluate((x) => window.__demoTest.seek(x), t); return t; }, { tolMs: 17 });
+  }
+  const hs = await health();
+  check('Persukus serveryje viena sesija su nauju ffmpeg', hs.sessions.length === 1 && hs.sessions[0].ffmpegPid && hs.sessions[0].ffmpegPid !== pid0,
+    { pidPries: pid0, pidPo: hs.sessions[0]?.ffmpegPid });
+  await seekAndCheck(page, check, 'Paspaudimas juostoje', async () => {
+    const pt = await seekPoint(page, 0.5);
+    await page.mouse.click(pt.x, pt.y);
+    return Math.round(0.5 * dur);
+  });
+  await seekAndCheck(page, check, 'Klavišas →', async () => {
+    const base = (await snap()).positionMs;
+    await page.keyboard.press('ArrowRight');
+    return Math.round(base + 5000);
+  });
+  await seekAndCheck(page, check, 'Klavišas ←', async () => {
+    const base = (await snap()).positionMs;
+    await page.keyboard.press('ArrowLeft');
+    return Math.round(base - 5000);
+  });
+  await seekAndCheck(page, check, 'Prie pat pabaigos', async () => { await page.evaluate((d) => window.__demoTest.seek(d - 1000), dur); return dur - 1000; }, { settleMs: 2500, expectEnd: true, tolMs: 17 });
+  await seekAndCheck(page, check, 'Persukimas po pabaigos (groja vėl)', async () => { await page.evaluate(() => window.__demoTest.seek(4000)); return 4000; }, { tolMs: 17 });
 
   // „Iš naujo“: nauja sesija nuo pradžios, serveryje lieka viena sesija.
   await page.click('#restart');

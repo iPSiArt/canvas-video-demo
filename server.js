@@ -10,7 +10,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { FlvDemuxer } from './lib/flv.js';
@@ -36,6 +36,17 @@ const MAX_WS_BUFFER = 4 * 1024 * 1024;
 const URL_PROTOCOLS = process.env.FFMPEG_PROTOCOLS || 'http,https,tcp,tls,crypto,rtmp,rtmps,rtsp,rtp,udp';
 
 const srcLabel = isUrl(SRC) ? SRC.replace(/\?.*$/, '') : path.basename(SRC);
+// Trukmė persukimui: ffprobe failui ar URL; tiesioginiam srautui ar LOOP – persukimo nėra.
+let DURATION_MS = null;
+let SEEKABLE = false;
+function probeDuration() {
+  const args = ['-v', 'error', ...(isUrl(SRC) ? ['-protocol_whitelist', URL_PROTOCOLS] : []),
+    '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', SRC];
+  const r = spawnSync(process.env.FFPROBE || 'ffprobe', args, { encoding: 'utf8', timeout: 15000 });
+  const sec = parseFloat(r.stdout);
+  DURATION_MS = Number.isFinite(sec) && sec > 0 ? Math.round(sec * 1000) : null;
+  SEEKABLE = DURATION_MS !== null && !LOOP;
+}
 const transcodeOpts = { fps: FPS, maxWidth: MAX_WIDTH, videoBitrate: VIDEO_BITRATE, loop: LOOP, protocols: URL_PROTOCOLS };
 
 const sessions = new Set();
@@ -74,64 +85,105 @@ class Session {
   }
 
   start() {
-    const args = ffmpegArgs(SRC, transcodeOpts);
-    this.ff = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    this.log(`ffmpeg pid ${this.ff.pid}: ${srcLabel}`);
-    this.sendJson({ type: 'hello', src: srcLabel, maxLeadMs: MAX_LEAD_MS });
+    this.sendJson({ type: 'hello', src: srcLabel, maxLeadMs: MAX_LEAD_MS, durationMs: DURATION_MS, seekable: SEEKABLE });
+    this.spawnFfmpeg(0);
+    // Periodinis patikrinimas: atleisti stabdį, kai klientas pasivijo ar WS buferis ištuštėjo.
+    this.timer = setInterval(() => this.throttle(), 100);
+  }
+
+  // Vienas ffmpeg procesas = viena „karta“. Persukus paleidžiamas naujas su -ss, o seno proceso
+  // išvestis (jau pipe'e esantys duomenys, EOS, klaidos) atmetama pagal kartos numerį.
+  spawnFfmpeg(seekMs) {
+    const gen = (this.gen = (this.gen ?? 0) + 1);
+    const ptsOffset = seekMs; // ffmpeg su -ss išvestį pradeda nuo 0, klientui grąžinam šaltinio laiką
+    const ff = spawn(FFMPEG, ffmpegArgs(SRC, { ...transcodeOpts, seekMs }), { stdio: ['ignore', 'pipe', 'pipe'] });
+    this.ff = ff;
+    this.throttled = false;
+    this.log(`ffmpeg pid ${ff.pid}: ${srcLabel}${seekMs ? ` nuo ${(seekMs / 1000).toFixed(2)} s` : ''}`);
+    const live = () => gen === this.gen && !this.closed;
 
     const demux = new FlvDemuxer({
-      onHeader: (info) => this.sendJson({ type: 'info', ...info }),
-      onVideoConfig: (avcC) => this.sendBin(packet(KIND_VIDEO_CONFIG, 0, 0, avcC)),
+      onHeader: (info) => live() && this.sendJson({ type: 'info', ...info }),
+      onVideoConfig: (avcC) => live() && this.sendBin(packet(KIND_VIDEO_CONFIG, 0, 0, avcC)),
       onVideo: (p) => {
-        this.notePts(p.pts);
-        this.sendBin(packet(KIND_VIDEO, p.key ? 1 : 0, p.pts, p.data));
+        if (!live()) return;
+        const pts = p.pts + ptsOffset;
+        this.notePts(pts);
+        this.sendBin(packet(KIND_VIDEO, p.key ? 1 : 0, pts, p.data));
       },
       onAudio: (p) => {
+        if (!live()) return;
         if (!this.audioConfigSent) {
           this.audioConfigSent = true;
           this.sendJson({ type: 'audio-config', format: 's16le', sampleRate: 44100, channels: p.channels });
         }
-        this.notePts(p.pts);
-        this.sendBin(packet(KIND_AUDIO, 0, p.pts, p.data));
+        const pts = p.pts + ptsOffset;
+        this.notePts(pts);
+        this.sendBin(packet(KIND_AUDIO, 0, pts, p.data));
       },
       onError: (err) => {
+        if (!live()) return;
         this.log(`FLV klaida: ${err.message}`);
         this.sendJson({ type: 'error', message: err.message });
         this.close();
       },
     });
 
-    this.ff.stdout.on('data', (chunk) => {
+    ff.stdout.on('data', (chunk) => {
+      if (!live()) return;
       demux.push(chunk);
       this.throttle();
     });
-    this.ff.stdout.on('end', () => {
-      if (!this.closed) {
+    ff.stdout.on('end', () => {
+      if (live()) {
         this.log('šaltinis baigėsi (EOS)');
         this.sendJson({ type: 'eos' });
       }
     });
 
     let stderrTail = '';
-    this.ff.stderr.on('data', (d) => {
-      if (this.closed) return; // po uždarymo ffmpeg tik praneša apie nutrauktą pipe
+    ff.stderr.on('data', (d) => {
+      if (!live()) return; // nutrauktas procesas tik praneša apie nutrauktą pipe
       stderrTail = (stderrTail + d.toString()).slice(-2000);
       for (const line of d.toString().split('\n')) if (line.trim()) this.log(`ffmpeg: ${line.trim()}`);
     });
-    this.ff.on('error', (err) => {
+    ff.on('error', (err) => {
       this.log(`ffmpeg nepasileido: ${err.message}`);
-      this.sendJson({ type: 'error', message: `ffmpeg nepasileido: ${err.message}` });
+      if (live()) this.sendJson({ type: 'error', message: `ffmpeg nepasileido: ${err.message}` });
     });
-    this.ff.on('exit', (code, signal) => {
+    ff.on('exit', (code, signal) => {
       this.log(`ffmpeg baigė: code=${code} signal=${signal}`);
-      if (!this.closed && code !== 0) {
+      if (live() && code !== 0) {
         this.sendJson({ type: 'error', message: `ffmpeg klaida (code ${code}): ${stderrTail.trim().split('\n').pop() || ''}` });
       }
-      this.ff = null;
+      if (this.ff === ff) this.ff = null;
     });
+  }
 
-    // Periodinis patikrinimas: atleisti stabdį, kai klientas pasivijo ar WS buferis ištuštėjo.
-    this.timer = setInterval(() => this.throttle(), 100);
+  killFfmpeg() {
+    const ff = this.ff;
+    this.ff = null;
+    if (!ff) return;
+    // Uždarius pipe ffmpeg gauna EPIPE net jei buvo užsiblokavęs; SIGKILL – atsarginis.
+    ff.stdout.destroy();
+    ff.kill('SIGTERM');
+    const t = setTimeout(() => ff.exitCode === null && ff.kill('SIGKILL'), 2000);
+    ff.once('exit', () => clearTimeout(t));
+  }
+
+  seek(t, seq) {
+    if (!SEEKABLE || !Number.isFinite(t)) return;
+    // Tikslas pritraukiamas prie išvesties kadrų tinklelio (1000/FPS ms): kitaip fps filtras šaltinio
+    // kadrus perdėlioja ir vaizdo PTS nuo turinio atsilieka iki pusės kadro.
+    const frameMs = 1000 / FPS;
+    const target = Math.round(Math.round(Math.max(0, Math.min(t, DURATION_MS - 250)) / frameMs) * frameMs);
+    this.gen++; // seno proceso išvestis nuo šiol ignoruojama
+    this.killFfmpeg();
+    this.clientClock = null;
+    this.firstPts = null;
+    this.lastPts = null;
+    this.sendJson({ type: 'seeked', seq, t: target }); // klientas iki šios žinutės seno srauto paketus išmeta
+    this.spawnFfmpeg(target);
   }
 
   lead() {
@@ -162,6 +214,8 @@ class Session {
     if (msg.type === 'clock') {
       this.clientClock = typeof msg.t === 'number' && Number.isFinite(msg.t) ? msg.t : null;
       this.throttle();
+    } else if (msg.type === 'seek') {
+      this.seek(Number(msg.t), msg.seq);
     }
   }
 
@@ -170,14 +224,7 @@ class Session {
     this.closed = true;
     clearInterval(this.timer);
     sessions.delete(this);
-    const ff = this.ff;
-    if (ff) {
-      // Uždarius pipe ffmpeg gauna EPIPE net jei buvo užsiblokavęs; SIGKILL – atsarginis.
-      ff.stdout.destroy();
-      ff.kill('SIGTERM');
-      const t = setTimeout(() => ff.exitCode === null && ff.kill('SIGKILL'), 2000);
-      ff.once('exit', () => clearTimeout(t));
-    }
+    this.killFfmpeg();
     if (this.ws.readyState === this.ws.OPEN) this.ws.close();
     this.log(`uždaryta, išsiųsta ${(this.bytesOut / 1e6).toFixed(1)} MB`);
   }
@@ -257,6 +304,8 @@ if (SRC === DEFAULT_SRC) {
   process.exit(1);
 }
 
+probeDuration();
 server.listen(PORT, HOST, () => {
-  console.log(`canvas-video-demo klauso http://${HOST}:${PORT} (šaltinis: ${srcLabel})`);
+  console.log(`canvas-video-demo klauso http://${HOST}:${PORT} (šaltinis: ${srcLabel}, ` +
+    `trukmė: ${DURATION_MS !== null ? `${(DURATION_MS / 1000).toFixed(1)} s` : 'nežinoma'}, persukimas: ${SEEKABLE ? 'taip' : 'ne'})`);
 });

@@ -2,7 +2,9 @@
 // ffmpeg argumentais kaip serveris ir įrašo tuos pačius dvejetainius paketus į failus site/media/.
 // Grotuvas (public/app.js) nukopijuojamas nepakeistas; index.html gauna <body data-source="static">.
 //
-// Naudojimas: node scripts/build-static.mjs   (reikia ffmpeg su libx264)
+// Naudojimas: node scripts/build-static.mjs           – tik grotuvo failai (media lieka nepakeista)
+//             node scripts/build-static.mjs --media   – papildomai iš naujo sugeneruoja media (reikia ffmpeg)
+// Media keičiama tik kai reikia: kiekvienas perkodavimas į viešą Git istoriją prideda ~4 MB.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,6 +25,21 @@ const CHANNELS = 1; // testinis sinusas mono – perpus mažesnis PCM failas
 const SAMPLE_RATE = 22050; // FLV PCM leidžia 44100/22050/11025; 1760 Hz pyptelėjimui pakanka
 const VIDEO_BITRATE = '800k'; // telefono ryšiui
 
+const regenerateMedia = process.argv.includes('--media') || !fs.existsSync(path.join(MEDIA, 'manifest.json'));
+if (regenerateMedia) await buildMedia();
+fs.mkdirSync(SITE, { recursive: true });
+for (const f of COPIED_FILES) fs.copyFileSync(path.join(PUBLIC, f), path.join(SITE, f));
+fs.writeFileSync(path.join(SITE, 'index.html'), renderStaticIndex(fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8')));
+fs.writeFileSync(path.join(SITE, '.nojekyll'), '');
+// Nebenaudojami grotuvo failai iš ankstesnių versijų.
+for (const f of fs.readdirSync(SITE)) {
+  if (f.endsWith('.js') && !COPIED_FILES.includes(f)) fs.rmSync(path.join(SITE, f));
+}
+const kb = (f) => (fs.statSync(path.join(MEDIA, f)).size / 1024).toFixed(0);
+console.log(`site/ paruoštas (${regenerateMedia ? 'media sugeneruota iš naujo' : 'media nepakeista'}): ` +
+  `video.bin ${kb('video.bin')} KB, audio.bin ${kb('audio.bin')} KB; grotuvas: ${COPIED_FILES.join(', ')}`);
+
+async function buildMedia() {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cvd-static-'));
 const src = path.join(tmp, 'test.mp4');
 await ensureTestMedia(src, { seconds: SECONDS });
@@ -57,7 +74,7 @@ await new Promise((resolve, reject) => {
 });
 fs.rmSync(tmp, { recursive: true, force: true });
 
-fs.rmSync(SITE, { recursive: true, force: true });
+fs.rmSync(MEDIA, { recursive: true, force: true });
 fs.mkdirSync(MEDIA, { recursive: true });
 fs.writeFileSync(path.join(MEDIA, 'video.bin'), Buffer.concat(video));
 fs.writeFileSync(path.join(MEDIA, 'audio.bin'), Buffer.concat(audio));
@@ -72,10 +89,4 @@ const manifest = {
   files: ['video.bin', 'audio.bin'],
 };
 fs.writeFileSync(path.join(MEDIA, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-
-for (const f of COPIED_FILES) fs.copyFileSync(path.join(PUBLIC, f), path.join(SITE, f));
-fs.writeFileSync(path.join(SITE, 'index.html'), renderStaticIndex(fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8')));
-fs.writeFileSync(path.join(SITE, '.nojekyll'), '');
-
-const kb = (f) => (fs.statSync(path.join(MEDIA, f)).size / 1024).toFixed(0);
-console.log(`site/ paruoštas: ${video.length - 1} vaizdo paketų (${kb('video.bin')} KB), ${audio.length} garso paketų (${kb('audio.bin')} KB), ${(lastPts / 1000).toFixed(2)} s`);
+}

@@ -30,9 +30,15 @@ code { font-size: 0.92em; color: var(--text); }
 
 .stage {
   position: relative;
+  display: flex;
+  flex-direction: column;
   margin: 16px 0 12px;
   background: #000;
   border: 1px solid var(--line);
+}
+
+.screen-wrap {
+  position: relative;
   aspect-ratio: 16 / 9;
 }
 
@@ -42,6 +48,61 @@ code { font-size: 0.92em; color: var(--text); }
   height: 100%;
   object-fit: contain;
 }
+
+/* Valdiklių juosta grotuvo konteineryje – matoma ir per visą ekraną. */
+.bar {
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  padding: 6px 10px 8px;
+}
+.bar-row { display: flex; align-items: center; gap: 10px; }
+.bar-row #play { min-width: 112px; }
+.time { font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+.keys { margin-left: auto; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
+button.icon { min-width: 44px; padding: 6px 10px; font-size: 1.1rem; line-height: 1.2; }
+
+.seek {
+  position: relative;
+  height: 28px;            /* didelė lietimo zona */
+  margin: 0 6px 4px;
+  cursor: pointer;
+  touch-action: none;      /* tempimas pirštu nestumdo puslapio */
+}
+.seek-track {
+  position: absolute;
+  left: 0; right: 0; top: 50%;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 3px;
+  background: #343a40;
+  overflow: hidden;
+}
+.seek-buffered, .seek-played { position: absolute; left: 0; top: 0; bottom: 0; width: 0; }
+.seek-buffered { background: #4a525a; }
+.seek-played { background: var(--accent); }
+.seek-handle {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 16px; height: 16px;
+  margin: -8px 0 0 -8px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+.seek.dragging .seek-handle, .seek:focus-visible .seek-handle { transform: scale(1.25); }
+.seek:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.seek.disabled { cursor: default; opacity: 0.45; }
+
+/* Visas ekranas: natūralus (Fullscreen API) ir pseudo (iPhone). */
+.stage:fullscreen { width: 100%; height: 100%; margin: 0; border: 0; }
+.stage:-webkit-full-screen { width: 100%; height: 100%; margin: 0; border: 0; }
+.stage.pseudo-fs { position: fixed; z-index: 1000; margin: 0; border: 0; }
+.stage:fullscreen .screen-wrap,
+.stage:-webkit-full-screen .screen-wrap,
+.stage.pseudo-fs .screen-wrap { flex: 1; min-height: 0; aspect-ratio: auto; }
+.stage:fullscreen .bar, .stage:-webkit-full-screen .bar, .stage.pseudo-fs .bar { background: rgba(27, 30, 33, 0.92); }
+html.pseudo-fs-lock, html.pseudo-fs-lock body { overflow: hidden; }
 
 .overlay {
   position: absolute;
@@ -72,7 +133,7 @@ button {
 }
 button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: 0.45; cursor: default; }
-#play { min-width: 120px; border-color: var(--accent); }
+#play { border-color: var(--accent); }
 
 .volume { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 
@@ -113,6 +174,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 .ios-hint { font-size: 0.9rem; }
 
 @media (max-width: 520px) {
+  .keys { display: none; }
+  .bar-row #fullscreen { margin-left: auto; }
   main { padding: 16px 12px 32px; }
   h1 { font-size: 1.2rem; }
   .controls { gap: 8px; }

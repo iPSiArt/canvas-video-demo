@@ -301,6 +301,32 @@ WebSocket buferis < 4 MB. Kitaip `stdout.pause()`: pipe užsipildo, ffmpeg užsi
 nebenaudoja CPU. Todėl pauzė kliente sustabdo ir transkodavimą, o po ilgos pauzės nėra „pasivijimo“ pliūpsnio.
 Uždarius WebSocket, ffmpeg stdout uždaromas (EPIPE), siunčiamas SIGTERM, po 2 s – SIGKILL.
 
+**Valdikliai.** Grojimo juosta yra grotuvo konteinerio viduje, todėl lieka matoma ir per visą ekraną:
+„Groti / Pauzė“, laikas (dabartinis / visas), progreso juosta ir visas ekranas. Klaviatūra: tarpas – pauzė,
+← → – ±5 s, F – visas ekranas, Esc – išeiti. Po pelės ar lietimo paspaudimo mygtukas nelaiko fokuso, o
+fokusuoto mygtuko tarpo atleidimas sustabdomas, todėl tarpas visada perjungia lygiai vieną kartą.
+- **Progreso juosta** (`public/seekbar.js`): paspaudimas ir tempimas per Pointer Events (pelė ir lietimas,
+  `touch-action: none`), tempiant rodoma peržiūros vieta, persukama atleidus; fokusuotai juostai Home/End.
+- **Visas ekranas** (`public/fullscreen.js`): kur yra Fullscreen API elementui (kompiuteriai, Android, iPad) –
+  `requestFullscreen()` konteineriui, Android papildomai `screen.orientation.lock('landscape')` (geriausiomis
+  pastangomis). iPhone Safari elemento fullscreen nepalaiko (BCD: „Only available on iPad, not on iPhone“), o
+  orientacijos užrakinimo Safari neturi – ten „pseudo“ režimas: konteineris `position: fixed` per visą langą, o
+  telefoną laikant vertikaliai turinys CSS'u pasukamas 90°, kad vaizdas būtų horizontalus (juostos padėtis tada
+  skaičiuojama pagal vertikalią ašį). Pasukus patį telefoną horizontaliai, pasukimas nuimamas. Jei natūralus
+  fullscreen atmetamas, naudojamas pseudo režimas.
+
+**Persukimas.** Grotuvo pusė abiem transportams vienoda (`seekTo` faile `public/app.js`): sustabdomi visi
+suplanuoti garso šaltiniai, uždaromi visi laukiantys kadrai, dekoderis sukuriamas iš naujo (seno dekoderio
+išvestis atmetama), laikrodžio inkaras nuimamas. Šaltinis pradeda nuo artimiausio ankstesnio raktinio kadro;
+kadrai iki tikslo T dekoduojami, bet nerodomi (kol grojimas neprasidėjo, rodomas naujausias kadras ≤ T), o
+laikrodis inkaruojamas ties T – todėl garsas ir vaizdas po persukimo vėl pagal tą pačią laiko ašį. Persukus
+pauzės metu rodomas tikslo kadras ir lieka pauzė; persukus po pabaigos – grojama. Greiti pakartotiniai persukimai:
+galioja paskutinis.
+- Serverio režime klientas siunčia `{"type":"seek","t","seq"}`; serveris pritraukia T prie 30 fps tinklelio,
+  nutraukia ffmpeg ir paleidžia naują su `-ss` (prieš `-i`), prie išvesties PTS prideda T ir atsako
+  `{"type":"seeked","seq","t"}`; iki šios žinutės klientas seno srauto paketus išmeta. Trukmė – `ffprobe`;
+  tiesioginiam srautui ir `LOOP=1` persukimo nėra (juosta išjungta).
+
 ### Paleidimas (Docker + bendras `.devstack` proxy)
 
 `compose.yaml` jungiasi prie išorinio `devstack_proxy` tinklo: tai bendras lokalus nginx-proxy su mkcert
@@ -380,7 +406,10 @@ užšaldo laikrodį ir serveris sustabdo srautą; ar tęsiant laikrodis nešoka;
 `<video>`/`<audio>` (tikrinamas DOM ir perimami `createElement`/`new Audio`); ar uždarius puslapį serveryje
 nelieka sesijos ir ffmpeg. Taip pat: 12 s pauzė, imituotas dekoderio atlaisvinimas
 (`window.__demoTest.simulateReclaim()`) ir 4 s sustabdytas atvaizdavimas (`__demoTest.freezeRender()`,
-imituoja paslėptą kortelę). `VERIFY_TO_END=1` papildomai laukia šaltinio pabaigos. Rezultatai:
+imituoja paslėptą kortelę). Valdikliai: visas ekranas (įjungimas mygtuku, išjungimas klavišu F), persukimas į
+40 / 10 / 25,345 / 0 s, paspaudimas juostoje, ← ir →, prie pat pabaigos ir po jos, ar serveryje lieka viena
+sesija su nauju ffmpeg; po kiekvieno persukimo – sinchronizacija pagal turinį (žr. žemiau).
+`VERIFY_TO_END=1` papildomai laukia šaltinio pabaigos. Rezultatai:
 `artifacts/verify-report.json` ir ekrano nuotraukos.
 
 Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai, įdiegiami
@@ -390,9 +419,11 @@ Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai
 
 | Naršyklė | Patikros | Vaizdo nuokrypis nuo garso (vid.) | Išmesta kadrų | Laikrodis | Wake Lock |
 |---|---|---|---|---|---|
-| Google Chrome 158 | 23/23 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
-| Firefox 159 (Playwright build) | 23/23 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
-| WebKit 27.2 (Playwright build, Safari variklis) | 23/23 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
+| Google Chrome 158 | 34/34 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
+| Firefox 159 (Playwright build) | 34/34 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
+| WebKit 27.2 (Playwright build, Safari variklis) | 34/34 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
+
+(34 patikros su valdikliais – 2026-11-30; nuokrypio stulpelis – iš grojimo be persukimo.)
 
 Neigiamas nuokrypis reiškia, kad nupieštas kadras vidutiniškai ~0,4 kadro (33 ms prie 30 fps) senesnis už tai,
 kas tuo metu girdima. Tai natūralu, nes kadras rodomas, kai jo laikas jau atėjo. Pauzės metu laikrodis
@@ -410,6 +441,14 @@ sraute. Rezultatas: 9 sekundės, `garsas − vaizdas` nuo −3,2 iki +1,3 ms (ma
 Klientas abu groja pagal tas pačias PTS, todėl žiūrovo pusėje lieka tik išvesties vėlavimo įvertinimo
 (`getOutputTimestamp`) paklaida – ją galima patikrinti tik tikrais garsiakalbiais: juosta ir pyptelėjimas
 turi sutapti akiai ir ausiai.
+
+**Sinchronizacija po persukimo – pagal turinį, ne tik pagal laiko žymes** (`scripts/lib-verify.mjs`,
+`window.__demoTest.probe()`): po kiekvieno persukimo tikrinama, kad (1) pirmas parodytas kadras ne toliau kaip
+vienas kadras nuo tikslo; (2) laikrodis po 2 s yra tikslas + ~2 s; (3) vaizdo nuokrypis nuo garso laikrodžio
+< 40 ms; (4) 1760 Hz pyptelėjimas (`AnalyserNode` be glotninimo) prasideda ties sveika sekunde pagal garso
+laikrodį (išmatuota +6…+31 ms – analizės lango ir rAF vėlavimas); (5) balta juosta kadre (canvas pikselis) yra
+tada ir tik tada, kai kadro PTS mod 1000 < 100. Kadras ties lygiai x,100 s laikomas neapibrėžtu: testsrc
+`drawbox enable='lt(mod(t,1),0.1)'` dėl slankiojo kablelio kai kuriose sekundėse jį dar nuspalvina.
 WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje Safari ir mobiliuosiuose
 įrenginiuose demo nebandytas.
 
@@ -419,7 +458,12 @@ WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje S
   transkoderio ir paketų dalijimo (tiesioginiam srautui) arba iš anksto paruoštų segmentų.
 - PCM garsas užima ~1,4 Mbit/s. Tai gerai lokaliai, bet per internetą geriau Opus + `AudioDecoder`
   (arba AAC). Tada garso dekodavimas priklauso nuo naršyklės WebCodecs garso palaikymo.
-- Nėra persukimo (seek). Jį reikėtų daryti nauju ffmpeg su `-ss` ir nauju inkaru `base`.
+- Serverio režime persukimas paleidžia naują ffmpeg (~0,3 s iki vaizdo); tiesioginiam srautui ir `LOOP=1`
+  persukimo nėra. Statinėje versijoje persukti galima tik į jau atsiųstą vietą – į tolimesnę grotuvas laukia,
+  kol atsiųs (HTTP Range nenaudojamas, visas failas ~4,3 MB).
+- iPhone pseudo-fullscreen nėra tikras visas ekranas: Safari adreso juosta ir „notch“ zonos lieka, vertikaliai
+  laikomame telefone vaizdas pasuktas (telefoną reikia pasukti). Android orientacijos užrakinimas – geriausiomis
+  pastangomis (emuliacijoje nepatikrintas).
 - Tiesioginiam URL šaltiniui pauzė sustabdo skaitymą. Ilgai pristabdžius, šaltinio serveris gali nutraukti ryšį.
 - Firefox Android neturi WebCodecs `VideoDecoder` – ten demo nerodys vaizdo (reikėtų JPEG atsarginio kelio,
   žr. tyrimą). Safari/iOS reikia 16.4+.
@@ -437,7 +481,8 @@ WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje S
 | `server.js` | HTTP + WebSocket serveris, ffmpeg sesijos, srauto valdymas |
 | `lib/flv.js` | Srautinis FLV demultiplekseris (H.264 + PCM) |
 | `lib/test-media.js` | Testinio failo generavimas (testsrc + sine su pyptelėjimais) |
-| `public/app.js` | Klientas: WebCodecs, canvas, Web Audio, A/V sinchronizacija, pauzė |
+| `public/app.js` | Klientas: WebCodecs, canvas, Web Audio, A/V sinchronizacija, pauzė, persukimas, klaviatūra |
+| `public/seekbar.js`, `public/fullscreen.js` | Progreso juosta (pelė, lietimas) ir visas ekranas (natūralus / iPhone pseudo) |
 | `scripts/verify.mjs` | Galinė patikra tikroje Chrome |
 | `Dockerfile`, `compose.yaml` | Konteineris ir `.devstack` prijungimas |
 | `lib/transcode.js` | Bendri ffmpeg argumentai ir paketų formatas (serveriui ir statinei versijai) |
@@ -445,6 +490,7 @@ WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje S
 | `scripts/build-static.mjs`, `lib/static-site.js` | Statinės versijos generavimas į `site/` |
 | `scripts/verify-static.mjs` | Statinės versijos patikra telefono emuliacijoje |
 | `scripts/check-sync.mjs` | Srauto lygio A/V sinchronizacijos matavimas |
+| `scripts/lib-verify.mjs` | Bendra persukimo ir sinchronizacijos pagal turinį patikra |
 | `.github/workflows/pages.yml` | `site/` diegimas į GitHub Pages iš įkelto commit'o |
 | `docs/research-factsheet.md` | Žaliavinė tyrimo faktų lentelė (anglų k.) |
 
@@ -474,8 +520,16 @@ Naršyklėje be WebCodecs vietoje grotuvo rodomas aiškus pranešimas (kodėl ir
 - dekoduotų kadrų skaičius ribojamas kartu su dar neišvestais kadrais (WebKit `decodeQueueSize` nukrenta
   anksčiau, nei kadras išvedamas – be to eilėje kaupėsi iki 21 `VideoFrame`).
 
+**Valdikliai ir persukimas statinėje versijoje** – tie patys kaip serverio režime (žr. 2 dalį: visas ekranas,
+progreso juosta, ← → tarpas F). Statinis šaltinis paketų neišmeta, o laiko atmintyje (~4,3 MB), todėl:
+- persukus vaizdo kursorius statomas ant paskutinio raktinio kadro ≤ T (GOP 2 s), garso – ant paketo su T;
+- srauto ribos atskaitos taškas, kol grotuvas iš naujo nepradėjo, yra T (ne laikrodis);
+- jei T dar neatsiųstas, laukiama (būsena „persukama“), kol atsiųs; tada grojama nuo T;
+- vaizdo konfigūracija (avcC) perduodama bent kartą net persukus labai anksti.
+
 ```bash
-npm run build:static     # sugeneruoja site/ (reikia ffmpeg su libx264)
+npm run build:static     # perkopijuoja grotuvą į site/ (media nekeičiama)
+node scripts/build-static.mjs --media   # + iš naujo sugeneruoja media (reikia ffmpeg su libx264)
 npm run verify:static    # patikra per https://canvas-video-demo.test/static/ arba nurodytą URL
 node scripts/verify-static.mjs https://ipsiart.github.io/canvas-video-demo/
 ```
@@ -483,18 +537,10 @@ node scripts/verify-static.mjs https://ipsiart.github.io/canvas-video-demo/
 **Diegimas:** `site/` generuojamas ir patikrinamas lokaliai, commit'inamas ir push'inamas į `main`. GitHub
 Actions (`.github/workflows/pages.yml`) iš to commit'o įkelia `site/` į GitHub Pages ir prideda `version.txt`
 su commit SHA. `verify:static` pirmiausia tikrina, ar `site/` sutampa su `public/` (kad nebūtų diegiama
-pasenusi kopija).
+pasenusi kopija). Media failai perkoduojami tik su `--media`: kiekvienas perkodavimas į viešą Git istoriją
+pridėtų ~4 MB.
 
-**Patikra viešame URL** (2026-11-29, `node scripts/verify-static.mjs https://ipsiart.github.io/canvas-video-demo/`
-su `VERIFY_TO_END=1`, diegtas commit `0c91d32`, visi failai baitas į baitą sutampa su lokaliu `site/`): **29/29**.
-
-| Profilis | Variklis | Rezultatas |
-|---|---|---|
-| iPhone 15 (393×659, lietimas, iOS UA) | Playwright WebKit 27.2 | groja iki galo (900 kadrų, 30,0 s), nuokrypis vid. −14,5 ms, pauzė/tęsimas, sistemos sustabdymas/paleidimas, garsas, be horizontalaus slinkimo |
-| Pixel 7 (412×839, lietimas, Android UA) | Google Chrome 158 | groja iki galo (900 kadrų), nuokrypis vid. −10,3 ms, pauzė/tęsimas, sistemos sustabdymas/paleidimas, garsas, be horizontalaus slinkimo |
-| Pixel 7 be `VideoDecoder` | Google Chrome 158 | aiškus pranešimas, „Groti“ išjungtas, media failai nesiunčiami |
-| Pixel 7, ~1,6 Mbit/s, 150 ms (CDP) | Google Chrome 158 | startas po ~1 s, 8 s be perbuferizavimo |
-| Pixel 7, ~0,72 Mbit/s – lėčiau už srautą (CDP) | Google Chrome 158 | 13 perbuferizavimų per 15 s, grojimas tęsiasi, nuokrypis −6 ms, garso neišmesta |
+<!-- STATINES-PATIKROS -->
 
 Tai emuliacija: telefono ekranas, UA ir lietimas stalinio kompiuterio naršyklės varikliuose. Tikrame telefone
 nepatikrinta: iOS tyliojo režimo jungiklis, mobilieji aparatiniai dekoderiai, programėlių perjungimas ir

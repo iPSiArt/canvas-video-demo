@@ -15,9 +15,24 @@
         Srautas ateina per WebSocket iš ffmpeg. Puslapyje nėra jokio media elemento.</p>
     </header>
 
-    <section class="stage">
-      <canvas id="screen" width="1280" height="720" aria-label="Vaizdo kadrai"></canvas>
-      <div id="overlay" class="overlay">Spauskite „Groti“</div>
+    <section id="stage" class="stage" aria-label="Grotuvas">
+      <div class="screen-wrap">
+        <canvas id="screen" width="1280" height="720" aria-label="Vaizdo kadrai"></canvas>
+        <div id="overlay" class="overlay">Spauskite „Groti“</div>
+      </div>
+      <div class="bar">
+        <div id="seek" class="seek disabled" role="slider" aria-label="Persukimas" aria-valuemin="0"
+             aria-valuemax="0" aria-valuenow="0" aria-disabled="true" tabindex="-1">
+          <div class="seek-track"><div class="seek-buffered"></div><div class="seek-played"></div></div>
+          <div class="seek-handle"></div>
+        </div>
+        <div class="bar-row">
+          <button id="play" type="button">▶ Groti</button>
+          <span id="time" class="time">0:00 / –:––</span>
+          <span class="keys" aria-hidden="true">tarpas · ← → 5 s · F</span>
+          <button id="fullscreen" class="icon" type="button" aria-label="Visas ekranas" title="Visas ekranas (F)">⛶</button>
+        </div>
+      </div>
     </section>
 
     <div id="unsupported" class="unsupported" role="alert" hidden>
@@ -26,7 +41,6 @@
       <p id="unsupported-browsers"></p>
     </div>
     <section class="controls">
-      <button id="play" type="button">▶ Groti</button>
       <button id="restart" type="button" disabled>↺ Iš naujo</button>
       <label class="volume">Garsumas
         <input id="volume" type="range" min="0" max="1" step="0.01" value="0.6">
