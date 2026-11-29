@@ -485,4 +485,16 @@ Actions (`.github/workflows/pages.yml`) iš to commit'o įkelia `site/` į GitHu
 su commit SHA. `verify:static` pirmiausia tikrina, ar `site/` sutampa su `public/` (kad nebūtų diegiama
 pasenusi kopija).
 
-<!-- STATINES-PATIKROS -->
+**Patikra viešame URL** (2026-11-29, `node scripts/verify-static.mjs https://ipsiart.github.io/canvas-video-demo/`
+su `VERIFY_TO_END=1`, diegtas commit `7dbe79f`, visi failai baitas į baitą sutampa su lokaliu `site/`): **26/26**.
+
+| Profilis | Variklis | Rezultatas |
+|---|---|---|
+| iPhone 15 (393×659, lietimas, iOS UA) | Playwright WebKit 27.2 | groja iki galo (900 kadrų, 30,0 s), nuokrypis vid. −14,5 ms, pauzė/tęsimas, garsas, be horizontalaus slinkimo |
+| Pixel 7 (412×839, lietimas, Android UA) | Google Chrome 158 | groja iki galo (900 kadrų), nuokrypis vid. −10,3 ms, pauzė/tęsimas, garsas, be horizontalaus slinkimo |
+| Pixel 7 be `VideoDecoder` | Google Chrome 158 | aiškus pranešimas, „Groti“ išjungtas, media failai nesiunčiami |
+| Pixel 7, ~1,6 Mbit/s, 150 ms (CDP) | Google Chrome 158 | startas po ~0,8 s, 8 s be perbuferizavimo |
+
+Tai emuliacija: telefono ekranas, UA ir lietimas stalinio kompiuterio naršyklės varikliuose. Tikrame telefone
+nepatikrinta: iOS tyliojo režimo jungiklis, mobilieji aparatiniai dekoderiai, programėlių perjungimas ir
+užrakinimas, tikras mobilusis tinklas.
