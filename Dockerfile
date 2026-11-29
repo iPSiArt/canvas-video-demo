@@ -10,6 +10,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY server.js ./
 COPY lib ./lib
 COPY public ./public
+COPY site ./site
 
 ENV HOST=0.0.0.0 \
     PORT=8080 \

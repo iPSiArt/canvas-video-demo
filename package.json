@@ -11,7 +11,9 @@
     "start": "node server.js",
     "make-media": "node -e \"import('./lib/test-media.js').then(m => m.ensureTestMedia('media/test.mp4')).then(made => console.log(made ? 'Sugeneruota media/test.mp4' : 'media/test.mp4 jau yra'))\"",
     "verify": "node scripts/verify.mjs",
-    "check-sync": "node scripts/check-sync.mjs"
+    "check-sync": "node scripts/check-sync.mjs",
+    "build:static": "node scripts/build-static.mjs",
+    "verify:static": "node scripts/verify-static.mjs"
   },
   "dependencies": {
     "ws": "8.23.1"

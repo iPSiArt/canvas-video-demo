@@ -1,6 +1,7 @@
 // Canvas video klientas.
 //
-// Srautas: WebSocket (dvejetainiai paketai su laiko žymėmis) ->
+// Transportas: WebSocket iš Node/ffmpeg serverio arba statiniai paketų failai (<body data-source="static">,
+// žr. static-source.js). Abu duoda tuos pačius dvejetainius paketus su laiko žymėmis ->
 //   vaizdas: EncodedVideoChunk -> WebCodecs VideoDecoder -> VideoFrame -> canvas 2D drawImage
 //   garsas:  PCM s16le -> AudioBuffer -> AudioBufferSourceNode, suplanuotas AudioContext laiko ašyje
 //
@@ -8,6 +9,9 @@
 // Garso paketai planuojami į tą ašį, o vaizdo kadras piešiamas, kai jo PTS <= girdimas laikas.
 // Pauzė = audioCtx.suspend(): sustoja ir garsas, ir laikrodis, todėl sustoja ir vaizdas.
 
+import { StaticSource } from './static-source.js';
+
+const SOURCE = document.body.dataset.source === 'static' ? 'static' : 'ws';
 const KIND_VIDEO_CONFIG = 1;
 const KIND_VIDEO = 2;
 const KIND_AUDIO = 3;
@@ -78,16 +82,45 @@ function showError(msg) {
   console.error('[demo]', msg);
 }
 
+const SUPPORTED_BROWSERS = 'Veikia: Chrome ir Edge 94+, Safari 16.4+ (ir iPhone / iPad su iOS 16.4+), ' +
+  'Firefox 130+ kompiuteryje. Firefox Android WebCodecs kol kas nepalaiko – telefone naudokite Chrome arba Safari.';
+
+// Aiškus pranešimas vietoje grotuvo, kai naršyklė negali dekoduoti vaizdo.
+function showUnsupported(reason) {
+  stats.state = 'nepalaikoma';
+  stats.error = reason;
+  btnPlay.disabled = true;
+  btnRestart.disabled = true;
+  overlay.textContent = 'Ši naršyklė negali rodyti šio demo';
+  overlay.hidden = false;
+  const box = $('unsupported');
+  $('unsupported-reason').textContent = reason;
+  $('unsupported-browsers').textContent = SUPPORTED_BROWSERS;
+  box.hidden = false;
+  console.warn('[demo] nepalaikoma:', reason);
+}
+
 function checkSupport() {
   if (!window.isSecureContext) {
-    showError('Puslapis atidarytas ne saugiame kontekste (reikia https:// arba localhost) – WebCodecs neprieinamas.');
+    showUnsupported('Puslapis atidarytas ne saugiu adresu (reikia https:// arba localhost), todėl WebCodecs neprieinamas.');
     return false;
   }
   if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) {
-    showError('Ši naršyklė nepalaiko WebCodecs VideoDecoder.');
+    showUnsupported('Jūsų naršyklė nepalaiko WebCodecs (VideoDecoder), todėl negali dekoduoti vaizdo be <video> elemento.');
     return false;
   }
   return true;
+}
+
+// Papildomai: ar dekoderis priima būtent mūsų H.264 profilį.
+async function checkCodec() {
+  if (!checkSupport()) return;
+  try {
+    const r = await VideoDecoder.isConfigSupported({ codec: 'avc1.42c01f' });
+    if (!r.supported) showUnsupported('Jūsų naršyklės WebCodecs nepalaiko H.264 (avc1.42c01f) dekodavimo.');
+  } catch (e) {
+    showUnsupported(`WebCodecs patikra nepavyko: ${e.message}`);
+  }
 }
 
 function ensureAudio() {
@@ -97,6 +130,21 @@ function ensureAudio() {
   } catch {
     audioCtx = new AudioContext({ latencyHint: 'interactive' });
   }
+  // Safari / iOS 16.4+: „playback“ kategorija, kad garsas grotų kaip media (tylusis jungiklis gali
+  // kitaip nutildyti Web Audio). Kitos naršyklės šios API neturi.
+  if (navigator.audioSession) {
+    try { navigator.audioSession.type = 'playback'; } catch {}
+  }
+  // Sistema gali pati sustabdyti kontekstą (iOS – programėlės perjungimas, ekrano užrakinimas). Tada
+  // rodome pauzę, kad kitas paspaudimas tęstų.
+  audioCtx.addEventListener('statechange', () => {
+    if (!S || S.base === null || S.userPaused || S.buffering || S.ended) return;
+    if (audioCtx.state !== 'running') {
+      S.userPaused = true;
+      stats.state = 'pauzė';
+      updatePlayButton();
+    }
+  });
   gainNode = audioCtx.createGain();
   gainNode.gain.value = Number(volume.value);
   analyser = audioCtx.createAnalyser();
@@ -132,7 +180,7 @@ function mediaNowMs() {
 
 function newSession() {
   return {
-    ws: null,
+    transport: null,
     info: null,
     audioCfg: null,
     eos: false,
@@ -144,6 +192,7 @@ function newSession() {
     decoderConfig: null,
     recoveries: 0,
     gop: [],
+    inflight: 0, // išsiųsta į dekoderį, bet kadras dar negautas
     lastOutTs: -Infinity,
     encoded: [],
     frames: [],
@@ -176,10 +225,18 @@ function start() {
   overlay.textContent = 'Jungiamasi…';
   overlay.hidden = false;
 
+  sess.transport = SOURCE === 'static' ? openStatic(sess) : openWebSocket(sess);
+  // Grojimo laikrodį siunčiam šaltiniui – jis pagal tai riboja, kiek duomenų siųsti į priekį.
+  sess.clockTimer = setInterval(() => sess.transport.send({ type: 'clock', t: mediaNowMs() }), 200);
+
+  btnRestart.disabled = false;
+  updatePlayButton();
+}
+
+function openWebSocket(sess) {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/stream`);
   ws.binaryType = 'arraybuffer';
-  sess.ws = ws;
   ws.onmessage = (ev) => {
     if (sess !== S) return;
     if (typeof ev.data === 'string') onControl(JSON.parse(ev.data));
@@ -188,13 +245,18 @@ function start() {
   ws.onclose = () => {
     if (sess === S && !sess.eos && stats.state !== 'klaida') showError('WebSocket ryšys nutrūko.');
   };
-  // Grojimo laikrodį siunčiam serveriui – jis pagal tai riboja, kiek duomenų siųsti į priekį.
-  sess.clockTimer = setInterval(() => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'clock', t: mediaNowMs() }));
-  }, 200);
+  return {
+    send: (msg) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg)),
+    close: () => ws.close(),
+  };
+}
 
-  btnRestart.disabled = false;
-  updatePlayButton();
+function openStatic(sess) {
+  return new StaticSource(new URL('media/', document.baseURI).href, {
+    onControl: (msg) => sess === S && onControl(msg),
+    onPacket: (buf) => sess === S && onPacket(buf),
+    onError: (msg) => sess === S && showError(msg),
+  });
 }
 
 function stopSession() {
@@ -202,7 +264,7 @@ function stopSession() {
   const sess = S;
   S = null;
   clearInterval(sess.clockTimer);
-  try { sess.ws?.close(); } catch {}
+  try { sess.transport?.close(); } catch {}
   for (const src of sess.sources) {
     try { src.stop(); } catch {}
   }
@@ -291,6 +353,7 @@ function createDecoder(sess) {
   dec.addEventListener('dequeue', () => sess === S && pump());
   dec.configure(sess.decoderConfig);
   sess.decoder = dec;
+  sess.inflight = 0;
 }
 
 function recoverDecoder(sess, e) {
@@ -321,7 +384,9 @@ function pump() {
       }
     }
   }
-  while (sess.encoded.length && dec.decodeQueueSize < MAX_DECODE_QUEUE && sess.frames.length < MAX_FRAME_QUEUE) {
+  // Ribojame ir dar neišvestus kadrus: kai kurios naršyklės (WebKit) decodeQueueSize nuleidžia iki 0
+  // anksčiau, nei kadras ateina į output, ir be šio skaitiklio kadrų eilė išauga virš ribos.
+  while (sess.encoded.length && dec.decodeQueueSize < MAX_DECODE_QUEUE && sess.frames.length + sess.inflight < MAX_FRAME_QUEUE) {
     const c = sess.encoded.shift();
     if (!sess.gotKey) {
       if (!c.key) { stats.skippedBeforeKey++; continue; }
@@ -330,16 +395,18 @@ function pump() {
     // GOP buferis: paketai nuo paskutinio raktinio kadro, kad atkūrus dekoderį būtų galima tęsti be tarpo.
     if (c.key) sess.gop = [c];
     else sess.gop.push(c);
+    sess.inflight++;
     dec.decode(new EncodedVideoChunk({ type: c.key ? 'key' : 'delta', timestamp: Math.round(c.ts * 1000), data: c.data }));
   }
   if (sess.eos && !sess.encoded.length && !sess.flushed) {
     sess.flushed = true;
-    dec.flush().catch(() => {});
+    dec.flush().then(() => { sess.inflight = 0; }, () => {});
   }
 }
 
 function onFrame(sess, frame) {
   if (sess !== S) { frame.close(); return; }
+  sess.inflight = Math.max(0, sess.inflight - 1);
   // Po dekoderio atkūrimo GOP perdekoduojamas – jau turėtus kadrus išmetam.
   if (frame.timestamp <= sess.lastOutTs) { frame.close(); return; }
   sess.lastOutTs = frame.timestamp;
@@ -426,9 +493,11 @@ function checkBuffering(nowMs) {
     if (S.buffering && S.eos) setBuffering(false);
     return;
   }
-  const aheadS = S.info?.hasAudio
-    ? (S.audioNextTime ?? 0) - audioCtx.currentTime
-    : ((S.lastVideoTs ?? 0) - nowMs) / 1000;
+  // Rezervas – mažesnis iš garso ir vaizdo (jei šaltiniai badauja atskirai, pvz. statiniai failai).
+  const reserves = [];
+  if (S.info?.hasAudio) reserves.push((S.audioNextTime ?? 0) - audioCtx.currentTime);
+  if (S.info?.hasVideo) reserves.push(((S.lastVideoTs ?? 0) - nowMs) / 1000);
+  const aheadS = reserves.length ? Math.min(...reserves) : 1;
   if (!S.buffering && aheadS < REBUFFER_LOW_S) setBuffering(true);
   else if (S.buffering && aheadS > REBUFFER_HIGH_S) setBuffering(false);
 }
@@ -619,4 +688,4 @@ window.__demoTest = {
   },
 };
 
-checkSupport();
+checkCodec();

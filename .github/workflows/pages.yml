@@ -1,0 +1,35 @@
+# Statinė versija (site/) į GitHub Pages iš įkelto commit'o.
+# site/ generuojamas lokaliai (npm run build:static) ir patikrinamas (npm run verify:static) prieš commit,
+# todėl diegiama lygiai tai, kas patikrinta. Workflow tik prideda version.txt su commit SHA.
+name: GitHub Pages (statinė versija)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+      - name: Commit žymė
+        run: echo "${GITHUB_SHA}" > site/version.txt
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5

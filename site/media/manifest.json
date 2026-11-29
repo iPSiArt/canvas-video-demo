@@ -1,0 +1,17 @@
+{
+  "format": "canvas-video-demo packets v1",
+  "src": "testsrc + sine, 30 s (statiniai failai)",
+  "hasVideo": true,
+  "hasAudio": true,
+  "startPts": 0,
+  "durationMs": 30015,
+  "audio": {
+    "format": "s16le",
+    "sampleRate": 22050,
+    "channels": 1
+  },
+  "files": [
+    "video.bin",
+    "audio.bin"
+  ]
+}

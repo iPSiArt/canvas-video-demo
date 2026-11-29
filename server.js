@@ -15,9 +15,11 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { FlvDemuxer } from './lib/flv.js';
 import { ensureTestMedia } from './lib/test-media.js';
+import { ffmpegArgs, isUrl, packet, KIND_VIDEO_CONFIG, KIND_VIDEO, KIND_AUDIO } from './lib/transcode.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
+const SITE = path.join(ROOT, 'site'); // statinė versija (scripts/build-static.mjs), pasiekiama per /static/
 
 const PORT = Number(process.env.PORT || 8090);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -33,40 +35,8 @@ const MAX_WS_BUFFER = 4 * 1024 * 1024;
 // URL šaltiniams leidžiami tik tinklo protokolai (be file:, concat:, data: ir pan.).
 const URL_PROTOCOLS = process.env.FFMPEG_PROTOCOLS || 'http,https,tcp,tls,crypto,rtmp,rtmps,rtsp,rtp,udp';
 
-const KIND_VIDEO_CONFIG = 1;
-const KIND_VIDEO = 2;
-const KIND_AUDIO = 3;
-
-const isUrl = (s) => /^[a-z][a-z0-9+.-]*:\/\//i.test(s);
 const srcLabel = isUrl(SRC) ? SRC.replace(/\?.*$/, '') : path.basename(SRC);
-
-function ffmpegArgs(src) {
-  const args = ['-hide_banner', '-loglevel', 'warning', '-nostdin'];
-  if (isUrl(src)) args.push('-protocol_whitelist', URL_PROTOCOLS);
-  else if (LOOP) args.push('-stream_loop', '-1');
-  args.push('-i', src);
-  args.push(
-    '-map', '0:v:0?', '-map', '0:a:0?',
-    // Vaizdas: kvadratiniai pikseliai, ne platesnis nei MAX_WIDTH, pastovus FPS.
-    '-vf', `scale=w='trunc(min(${MAX_WIDTH}\\,iw)/2)*2':h=-2,setsar=1,fps=${FPS},format=yuv420p`,
-    '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
-    '-profile:v', 'baseline', '-bf', '0', '-g', String(FPS * 2), '-sc_threshold', '0',
-    '-b:v', VIDEO_BITRATE, '-maxrate', VIDEO_BITRATE, '-bufsize', String(parseInt(VIDEO_BITRATE, 10) * 2) + 'k',
-    // Garsas: PCM s16le 44,1 kHz stereo (FLV PCM leidžia tik 44,1/22,05/11,025 kHz).
-    // aresample=async=1 užpildo tarpus ir laiko garsą prie laiko žymių.
-    '-af', 'aresample=async=1', '-c:a', 'pcm_s16le', '-ar', '44100', '-ac', '2',
-    '-f', 'flv', '-flvflags', 'no_duration_filesize', 'pipe:1',
-  );
-  return args;
-}
-
-function packet(kind, flags, pts, payload) {
-  const head = Buffer.allocUnsafe(10);
-  head[0] = kind;
-  head[1] = flags;
-  head.writeDoubleBE(pts, 2);
-  return Buffer.concat([head, payload]);
-}
+const transcodeOpts = { fps: FPS, maxWidth: MAX_WIDTH, videoBitrate: VIDEO_BITRATE, loop: LOOP, protocols: URL_PROTOCOLS };
 
 const sessions = new Set();
 let nextId = 1;
@@ -104,7 +74,7 @@ class Session {
   }
 
   start() {
-    const args = ffmpegArgs(SRC);
+    const args = ffmpegArgs(SRC, transcodeOpts);
     this.ff = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     this.log(`ffmpeg pid ${this.ff.pid}: ${srcLabel}`);
     this.sendJson({ type: 'hello', src: srcLabel, maxLeadMs: MAX_LEAD_MS });
@@ -219,6 +189,9 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.json': 'application/json',
+  '.bin': 'application/octet-stream',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 const server = http.createServer((req, res) => {
@@ -232,9 +205,16 @@ const server = http.createServer((req, res) => {
     }));
     return;
   }
-  const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '');
-  const file = path.resolve(PUBLIC, rel);
-  if (!file.startsWith(PUBLIC + path.sep)) {
+  if (url.pathname === '/static') {
+    res.writeHead(301, { location: '/static/' }).end();
+    return;
+  }
+  const isStatic = url.pathname.startsWith('/static/');
+  const root = isStatic ? SITE : PUBLIC;
+  let rel = decodeURIComponent(isStatic ? url.pathname.slice('/static/'.length) : url.pathname).replace(/^\/+/, '');
+  if (rel === '' || rel.endsWith('/')) rel += 'index.html';
+  const file = path.resolve(root, rel);
+  if (!file.startsWith(root + path.sep)) {
     res.writeHead(403).end();
     return;
   }

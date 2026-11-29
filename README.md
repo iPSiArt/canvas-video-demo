@@ -4,8 +4,12 @@ Video naršyklėje be `<video>` ir `<audio>` elementų: serveris su ffmpeg trans
 paketus per WebSocket, JavaScript dekoduoja vaizdą per WebCodecs ir piešia kadrus į `<canvas>`, o garsas
 groja per Web Audio. Naršyklei tai yra puslapis su animuota drobe ir garso grafu, ne media elementas.
 
-Dokumente dvi dalys: [tyrimas](#1-tyrimas-būdų-palyginimas) (penkių būdų palyginimas ir rekomendacija) ir
-[techninis pavyzdys](#2-techninis-pavyzdys) (veikiantis Node serveris + klientas, paleidimas, patikra).
+**Vieša statinė versija (telefonui):** https://ipsiart.github.io/canvas-video-demo/ – tas pats grotuvas, tik
+iš anksto paruošti H.264 ir garso paketai vietoje serverio (žr. [statinė versija](#3-statinė-versija-be-serverio)).
+
+Dokumente trys dalys: [tyrimas](#1-tyrimas-būdų-palyginimas) (penkių būdų palyginimas ir rekomendacija),
+[techninis pavyzdys](#2-techninis-pavyzdys) (Node serveris + klientas, paleidimas, patikra) ir
+[statinė versija](#3-statinė-versija-be-serverio) (be serverio, GitHub Pages).
 
 ## 1. Tyrimas: būdų palyginimas
 
@@ -297,24 +301,26 @@ WebSocket buferis < 4 MB. Kitaip `stdout.pause()`: pipe užsipildo, ffmpeg užsi
 nebenaudoja CPU. Todėl pauzė kliente sustabdo ir transkodavimą, o po ilgos pauzės nėra „pasivijimo“ pliūpsnio.
 Uždarius WebSocket, ffmpeg stdout uždaromas (EPIPE), siunčiamas SIGTERM, po 2 s – SIGKILL.
 
-### Paleidimas (pagrindinis būdas: Docker + `.devstack`)
+### Paleidimas (Docker + bendras `.devstack` proxy)
 
-Reikia veikiančio `~/Sites/.devstack` (`cd ~/Sites/.devstack && docker compose up -d`). Sertifikatas jau
-sukurtas; naujoje mašinoje jis kuriamas prieš keliant konteinerį:
+`compose.yaml` jungiasi prie išorinio `devstack_proxy` tinklo: tai bendras lokalus nginx-proxy su mkcert
+sertifikatais ir `*.test` DNS (`VIRTUAL_HOST`, `VIRTUAL_PORT`). Be tokios aplinkos naudokite
+[paleidimą be Docker](#paleidimas-be-docker-greitam-bandymui). Sertifikatas kuriamas prieš keliant konteinerį:
 
 ```bash
-mkcert -cert-file ~/Sites/.devstack/certs/canvas-video-demo.test.crt \
-       -key-file  ~/Sites/.devstack/certs/canvas-video-demo.test.key \
+mkcert -cert-file <devstack>/certs/canvas-video-demo.test.crt \
+       -key-file  <devstack>/certs/canvas-video-demo.test.key \
        'canvas-video-demo.test' '*.canvas-video-demo.test' localhost 127.0.0.1
-cd ~/Sites/.devstack && docker compose restart proxy
+# tada perkrauti proxy konteinerį
 ```
 
 Paleidimas:
 
 ```bash
-cd ~/Sites/canvas-video-demo
 docker compose up -d --build
-open https://canvas-video-demo.test
+open https://canvas-video-demo.test          # serverio versija
+open https://canvas-video-demo.test/static/  # statinė versija (site/), patikrai po poaplankiu
+docker compose down                          # sustabdyti
 ```
 
 Atsidarius puslapį spauskite „Groti“. Naršyklės autoplay politika leidžia paleisti `AudioContext` tik po
@@ -384,9 +390,9 @@ Kitoms naršyklėms: `BROWSER=firefox` arba `BROWSER=webkit` (Playwright buildai
 
 | Naršyklė | Patikros | Vaizdo nuokrypis nuo garso (vid.) | Išmesta kadrų | Laikrodis | Wake Lock |
 |---|---|---|---|---|---|
-| Google Chrome 158 | 22/22 (+„Iš naujo“ 23/23) | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
-| Firefox 159 (Playwright build) | 22/22 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
-| WebKit 27.2 (Playwright build, Safari variklis) | 22/22 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
+| Google Chrome 158 | 23/23 | −10,7 ms | 0 | `getOutputTimestamp` | gautas |
+| Firefox 159 (Playwright build) | 23/23 | −11,7 ms | 0 | `getOutputTimestamp` | gautas |
+| WebKit 27.2 (Playwright build, Safari variklis) | 23/23 | −13,3 ms | 0 | `getOutputTimestamp` | gautas |
 
 Neigiamas nuokrypis reiškia, kad nupieštas kadras vidutiniškai ~0,4 kadro (33 ms prie 30 fps) senesnis už tai,
 kas tuo metu girdima. Tai natūralu, nes kadras rodomas, kai jo laikas jau atėjo. Pauzės metu laikrodis
@@ -434,3 +440,49 @@ WebKit ir Firefox čia yra Playwright buildai, ne Apple Safari ar iOS: tikroje S
 | `public/app.js` | Klientas: WebCodecs, canvas, Web Audio, A/V sinchronizacija, pauzė |
 | `scripts/verify.mjs` | Galinė patikra tikroje Chrome |
 | `Dockerfile`, `compose.yaml` | Konteineris ir `.devstack` prijungimas |
+| `lib/transcode.js` | Bendri ffmpeg argumentai ir paketų formatas (serveriui ir statinei versijai) |
+| `public/static-source.js` | Statinis transportas: paketų failai vietoje WebSocket |
+| `scripts/build-static.mjs`, `lib/static-site.js` | Statinės versijos generavimas į `site/` |
+| `scripts/verify-static.mjs` | Statinės versijos patikra telefono emuliacijoje |
+| `scripts/check-sync.mjs` | Srauto lygio A/V sinchronizacijos matavimas |
+| `.github/workflows/pages.yml` | `site/` diegimas į GitHub Pages iš įkelto commit'o |
+| `docs/research-factsheet.md` | Žaliavinė tyrimo faktų lentelė (anglų k.) |
+
+## 3. Statinė versija be serverio
+
+**Vieša nuoroda:** https://ipsiart.github.io/canvas-video-demo/ (diegto commit'o SHA:
+[`version.txt`](https://ipsiart.github.io/canvas-video-demo/version.txt)).
+
+Tas pats grotuvas (`public/app.js`, nukopijuotas be pakeitimų) – skiriasi tik transportas. Vietoje WebSocket
+`<body data-source="static">` įjungia `public/static-source.js`, kuris:
+- parsisiunčia `media/manifest.json`, `media/video.bin` ir `media/audio.bin` srautu (`fetch` + `ReadableStream`),
+  todėl grojimas prasideda neparsisiuntus viso failo;
+- grotuvui perduoda tuos pačius JSON pranešimus ir tuos pačius dvejetainius paketus, kuriuos siunčia serveris;
+- atkartoja serverio srauto valdymą: paketas perduodamas, kai jo PTS ne daugiau kaip 1,5 s priekyje grotuvo
+  laikrodžio, todėl pauzė, perbuferizavimas ir A/V sinchronizacija veikia lygiai taip pat.
+
+Turinys – tik sugeneruotas testsrc vaizdas ir sinusas su pyptelėjimais (30 s), perkoduoti tais pačiais ffmpeg
+argumentais kaip serveryje (`lib/transcode.js`): H.264 Baseline 1280×720 30 fps ~800 kbit/s ir PCM 22,05 kHz
+mono. Iš viso ~4,3 MB (~1,1 Mbit/s). Failo formatas: įrašų seka `[ilgis u32][paketas]`, paketas toks pat kaip
+WebSocket žinutė.
+
+Naršyklėje be WebCodecs vietoje grotuvo rodomas aiškus pranešimas (kodėl ir kokios naršyklės tinka),
+„Groti“ išjungtas, media failai nesiunčiami. Kiti mobilieji dalykai:
+- iOS: `navigator.audioSession.type = 'playback'` (Safari 16.4+) ir užuomina apie tyliojo režimo jungiklį;
+- jei sistema pati sustabdo garso kontekstą (programėlės perjungimas, užrakinimas), rodoma pauzė, kitas
+  paspaudimas tęsia;
+- dekoduotų kadrų skaičius ribojamas kartu su dar neišvestais kadrais (WebKit `decodeQueueSize` nukrenta
+  anksčiau, nei kadras išvedamas – be to eilėje kaupėsi iki 21 `VideoFrame`).
+
+```bash
+npm run build:static     # sugeneruoja site/ (reikia ffmpeg su libx264)
+npm run verify:static    # patikra per https://canvas-video-demo.test/static/ arba nurodytą URL
+node scripts/verify-static.mjs https://ipsiart.github.io/canvas-video-demo/
+```
+
+**Diegimas:** `site/` generuojamas ir patikrinamas lokaliai, commit'inamas ir push'inamas į `main`. GitHub
+Actions (`.github/workflows/pages.yml`) iš to commit'o įkelia `site/` į GitHub Pages ir prideda `version.txt`
+su commit SHA. `verify:static` pirmiausia tikrina, ar `site/` sutampa su `public/` (kad nebūtų diegiama
+pasenusi kopija).
+
+<!-- STATINES-PATIKROS -->

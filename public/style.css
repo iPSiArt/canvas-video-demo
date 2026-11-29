@@ -99,3 +99,28 @@ button:disabled { opacity: 0.45; cursor: default; }
 .stats dd { margin: 0; font-variant-numeric: tabular-nums; }
 
 .error { color: var(--bad); }
+
+.unsupported {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--bad);
+  border-radius: 6px;
+  background: #2a1d1b;
+}
+.unsupported[hidden] { display: none; }
+.unsupported p { margin: 6px 0 0; color: var(--text); }
+
+.ios-hint { font-size: 0.9rem; }
+
+@media (max-width: 520px) {
+  main { padding: 16px 12px 32px; }
+  h1 { font-size: 1.2rem; }
+  .controls { gap: 8px; }
+  .controls button { flex: 1 1 auto; }
+  .volume { flex: 1 1 100%; }
+  .volume input { flex: 1; }
+  .meter { flex: 1 1 100%; width: auto; }
+  .stats { grid-template-columns: 1fr 1fr; }
+  .stats div { padding: 6px 8px; }
+  .stats dd { font-size: 0.85rem; overflow-wrap: anywhere; }
+}

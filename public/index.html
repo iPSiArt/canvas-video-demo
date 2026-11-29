@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Canvas video demo – WebCodecs + Web Audio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <main>
@@ -20,6 +20,11 @@
       <div id="overlay" class="overlay">Spauskite „Groti“</div>
     </section>
 
+    <div id="unsupported" class="unsupported" role="alert" hidden>
+      <strong>Ši naršyklė negali rodyti šio demo.</strong>
+      <p id="unsupported-reason"></p>
+      <p id="unsupported-browsers"></p>
+    </div>
     <section class="controls">
       <button id="play" type="button">▶ Groti</button>
       <button id="restart" type="button" disabled>↺ Iš naujo</button>
@@ -35,10 +40,11 @@
     </section>
 
     <footer>
+      <p class="ios-hint">iPhone: jei vaizdas rodomas, bet garso negirdite, patikrinkite tyliojo režimo jungiklį ir garsumą.</p>
       <p>Testiniame faile balta juosta viršuje ir aukštas pyptelėjimas turi sutapti kiekvienos sekundės pradžioje.
         Skaičius kadre – laikas šimtosiomis sekundės dalimis.</p>
     </footer>
   </main>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>
