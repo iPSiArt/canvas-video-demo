@@ -540,7 +540,20 @@ su commit SHA. `verify:static` pirmiausia tikrina, ar `site/` sutampa su `public
 pasenusi kopija). Media failai perkoduojami tik su `--media`: kiekvienas perkodavimas į viešą Git istoriją
 pridėtų ~4 MB.
 
-<!-- STATINES-PATIKROS -->
+**Patikra viešame URL** (2026-11-30, `VERIFY_TO_END=1 node scripts/verify-static.mjs https://ipsiart.github.io/canvas-video-demo/`,
+diegtas commit `4e442b4`, visi failai baitas į baitą sutampa su lokaliu `site/`): **69/69**.
+
+| Profilis | Variklis | Rezultatas |
+|---|---|---|
+| Kompiuteris 1280×800 | Google Chrome 158 | visas ekranas (Fullscreen API) įjungtas ir išjungtas; persukimas paspaudimu, tempimu pele, ← →, į 20 / 5 / 12,345 / 0 / 27 s, pauzėje, 5 iš eilės, prie pabaigos ir po jos – visur A/V sinchroniška; tarpas – lygiai vienas perjungimas ir su fokusuotu mygtuku; sugrota iki galo |
+| iPhone 15 (393×659, lietimas, iOS UA) | Playwright WebKit 27.2 | pseudo-fullscreen vertikaliai (pasukta 90°, bakstelėjimas juostoje teisingas pagal vertikalią ašį) ir horizontaliai (be pasukimo), išjungiamas; persukimas bakstelėjimu ir į 20 / 5 / 12,345 s, pauzėje, 5 iš eilės, prie pabaigos ir po jos; sugrota iki galo |
+| Pixel 7 (412×839, lietimas, Android UA) | Google Chrome 158 | visas ekranas (Fullscreen API) įjungtas ir išjungtas; persukimas bakstelėjimu, tempimu pirštu (CDP touch), į 20 / 5 / 12,345 s, pauzėje, 5 iš eilės, prie pabaigos ir po jos; sugrota iki galo |
+| Pixel 7 be `VideoDecoder` | Google Chrome 158 | aiškus pranešimas, „Groti“ ir visas ekranas išjungti, media failai nesiunčiami |
+| Pixel 7, ~1,6 Mbit/s, 150 ms (CDP) | Google Chrome 158 | startas po ~1 s; persukimas į dar neatsiųstą 26 s – laukė 13 s („persukama“), tada grojo sinchroniškai |
+| Pixel 7, ~0,72 Mbit/s – lėčiau už srautą (CDP) | Google Chrome 158 | 12 perbuferizavimų per 15 s, grojimas tęsiasi, nuokrypis −7 ms, garso neišmesta |
+
+Po kiekvieno persukimo: pirmas kadras ne toliau kaip vienas kadras nuo tikslo, pyptelėjimai prasidėjo ties sveika
+sekunde +6…+31 ms (pagal garso laikrodį), baltos juostos neatitikimų 0, vaizdo nuokrypis vid. −3…−15 ms.
 
 Tai emuliacija: telefono ekranas, UA ir lietimas stalinio kompiuterio naršyklės varikliuose. Tikrame telefone
 nepatikrinta: iOS tyliojo režimo jungiklis, mobilieji aparatiniai dekoderiai, programėlių perjungimas ir
