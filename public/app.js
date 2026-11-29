@@ -135,13 +135,20 @@ function ensureAudio() {
   if (navigator.audioSession) {
     try { navigator.audioSession.type = 'playback'; } catch {}
   }
-  // Sistema gali pati sustabdyti kontekstą (iOS – programėlės perjungimas, ekrano užrakinimas). Tada
-  // rodome pauzę, kad kitas paspaudimas tęstų.
+  // Sistema gali pati sustabdyti kontekstą (iOS – programėlės perjungimas, ekrano užrakinimas) ir vėliau
+  // pati jį paleisti. UI seka abi kryptis: sustabdžius rodoma pauzė (kitas paspaudimas tęsia), sistemai
+  // paleidus – vėl „groja“. Mūsų pačių suspend() (pauzė, perbuferizavimas) čia ignoruojamas.
   audioCtx.addEventListener('statechange', () => {
-    if (!S || S.base === null || S.userPaused || S.buffering || S.ended) return;
-    if (audioCtx.state !== 'running') {
+    if (!S || S.base === null || S.buffering || S.ended) return;
+    if (audioCtx.state !== 'running' && !S.userPaused) {
       S.userPaused = true;
+      S.systemPaused = true;
       stats.state = 'pauzė';
+      updatePlayButton();
+    } else if (audioCtx.state === 'running' && S.systemPaused) {
+      S.userPaused = false;
+      S.systemPaused = false;
+      stats.state = 'groja';
       updatePlayButton();
     }
   });
@@ -595,6 +602,7 @@ btnPlay.addEventListener('click', () => {
     return;
   }
   S.userPaused = !S.userPaused;
+  S.systemPaused = false;
   if (S.userPaused) {
     audioCtx.suspend();
     stats.state = 'pauzė';
@@ -686,6 +694,10 @@ window.__demoTest = {
   freezeRender(ms) {
     renderFrozenUntil = performance.now() + ms;
   },
+  // Imituoja sistemos sustabdytą / vėl paleistą garso kontekstą (be mūsų vėliavų).
+  systemSuspend: () => audioCtx?.suspend(),
+  systemResume: () => audioCtx?.resume(),
+  playLabel: () => btnPlay.textContent,
 };
 
 checkCodec();

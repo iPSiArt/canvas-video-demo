@@ -108,6 +108,17 @@ for (const prof of PROFILES) {
     const r1 = await snap();
     check(`${P} Tęsiant laikrodis nešoka`, r1.clockMs - p2.clockMs > 1100 && r1.clockMs - p2.clockMs < 1800, `${(r1.clockMs - p2.clockMs).toFixed(0)} ms`);
 
+    // Sistema sustabdo ir vėl paleidžia garso kontekstą (kaip iOS perjungiant programėles).
+    await page.evaluate(() => window.__demoTest.systemSuspend());
+    await page.waitForTimeout(800);
+    const sys1 = await page.evaluate(() => ({ state: window.__demo.state, label: window.__demoTest.playLabel(), clockMs: window.__demo.clockMs }));
+    await page.evaluate(() => window.__demoTest.systemResume());
+    await page.waitForTimeout(1200);
+    const sys2 = await page.evaluate(() => ({ state: window.__demo.state, label: window.__demoTest.playLabel(), clockMs: window.__demo.clockMs }));
+    check(`${P} Sistemos sustabdymas ir paleidimas atsispindi mygtuke`,
+      sys1.state === 'pauzė' && /Tęsti/.test(sys1.label) && sys2.state === 'groja' && /Pauzė/.test(sys2.label) && sys2.clockMs - sys1.clockMs > 800,
+      `${sys1.state}/${sys1.label} -> ${sys2.state}/${sys2.label}, laikrodis +${(sys2.clockMs - sys1.clockMs).toFixed(0)} ms`);
+
     if (process.env.VERIFY_TO_END) {
       await page.waitForFunction(() => window.__demo.state === 'baigta', null, { timeout: 60000 });
       const e = await snap();
@@ -164,6 +175,29 @@ for (const prof of PROFILES) {
   await page.waitForTimeout(8000);
   const s = await page.evaluate(() => ({ ...window.__demo }));
   check('Lėtas tinklas: groja be klaidų', s.clockMs > 5000 && !s.error, `startas po ${startMs} ms, laikrodis ${(s.clockMs / 1000).toFixed(1)} s per 8 s, perbuferizavimų ${s.rebuffers}, srautas ${s.kbps.toFixed(0)} kbit/s, nuokrypis vid. ${s.avDriftAvgMs?.toFixed(1)} ms`);
+  await browser.close();
+}
+
+// Tinklas lėtesnis už srautą (~0,72 Mbit/s < ~1,1 Mbit/s): turi įvykti perbuferizavimas, po jo grojimas tęsiasi
+// ir vaizdas lieka sinchronizuotas su garsu.
+{
+  console.log('\n== Tinklas lėtesnis už srautą (Pixel 7, ~0,72 Mbit/s, 150 ms)');
+  const browser = await launch('chrome');
+  const context = await browser.newContext({ ...pw.devices['Pixel 7'] });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 150, downloadThroughput: 90_000, uploadThroughput: 50_000 });
+  await page.goto(URL_, { waitUntil: 'load' });
+  await page.tap('#play');
+  await page.waitForTimeout(15000);
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await page.waitForFunction(() => window.__demo.state === 'groja', null, { timeout: 15000 });
+  await page.waitForTimeout(1500);
+  const s = await page.evaluate(() => ({ ...window.__demo }));
+  check('Lėtesnis už srautą tinklas: perbuferizuoja ir tęsia sinchronizuotai',
+    s.rebuffers > 0 && !s.error && s.state === 'groja' && Math.abs(s.avDriftMs) < 34,
+    `perbuferizavimų ${s.rebuffers}, laikrodis ${(s.clockMs / 1000).toFixed(1)} s, paskutinis nuokrypis ${s.avDriftMs?.toFixed(1)} ms, garso išmesta ${s.audioDropped}`);
   await browser.close();
 }
 
